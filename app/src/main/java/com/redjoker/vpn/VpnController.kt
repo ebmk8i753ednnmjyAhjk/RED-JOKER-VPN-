@@ -197,7 +197,10 @@ class VpnController(
     private fun probeEndpoint(config: Config): Long {
         val endpoint = config.peers.firstOrNull()?.endpoint?.orElse(null) ?: return -1
         return try {
-            val address = endpoint.resolved.orElse(null) ?: InetAddress.getByName(endpoint.host)
+            val address = endpoint.resolved.orElse(null)
+                ?.host
+                ?.let(InetAddress::getByName)
+                ?: InetAddress.getByName(endpoint.host)
             val startedAt = System.nanoTime()
             if (!address.isReachable(PING_TIMEOUT_MS)) return -1
             val elapsed = (System.nanoTime() - startedAt) / 1_000_000L

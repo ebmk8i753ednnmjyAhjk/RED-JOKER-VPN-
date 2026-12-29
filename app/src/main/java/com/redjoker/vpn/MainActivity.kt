@@ -130,10 +130,13 @@ class MainActivity : Activity() {
         } else {
             ""
         }
-        snapshot.pingMillis?.let { ping ->
-            preferences.edit().putLong(pingKey(activeServer), ping).apply()
-        } ?: if (snapshot.state == ConnectionState.CONNECTED) {
-            preferences.edit().remove(pingKey(activeServer)).apply()
+        if (snapshot.state == ConnectionState.CONNECTED) {
+            val ping = snapshot.pingMillis
+            if (ping == null) {
+                preferences.edit().remove(pingKey(activeServer)).apply()
+            } else {
+                preferences.edit().putLong(pingKey(activeServer), ping).apply()
+            }
         }
 
         if (snapshot.state == ConnectionState.CONNECTED) {
