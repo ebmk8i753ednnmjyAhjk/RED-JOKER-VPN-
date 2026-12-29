@@ -1,14 +1,16 @@
-# RED JOKER VPN
+# RJ JOKER VPN
 
-An Android WireGuard client with Home, Usage, Logs, and Settings screens. The interface uses a dark RED JOKER theme by default and includes a locally generated app-specific device ID.
+An Android WireGuard client with Home, Usage, Logs, and Settings screens. It uses the official WireGuard Android tunnel backend; it does not pretend a connection succeeded before a peer handshake is reported.
 
-## Connect
+## Configure a server
 
-This repository contains the Android client, not a VPN server. To connect, import a valid WireGuard `.conf` profile from a server you administer or have permission to use, grant Android's VPN permission, and connect. The app reports **Connected** only after the WireGuard backend reports a recent peer handshake; otherwise it reports **Connection failed** with the reason. Imported profile contents are parsed in memory and are not copied into app storage.
+This repository does not operate VPN servers. Select a location, open Settings, and enter the WireGuard server endpoint, server public key, allowed IPs, DNS, and client tunnel address from a server you control or are authorized to use. Copy the app's generated public key into that server's peer configuration before connecting. The app creates its WireGuard keypair on first launch and encrypts the private key using Android Keystore (AES-GCM).
+
+The country names are location labels only; no server endpoints are provisioned in the app. Ping appears only when the endpoint responds to an ICMP reachability probe. Public-IP lookup and speed testing require a working tunnel and contact the configured HTTPS test services. Usage history and app preferences are stored locally.
 
 ## Build
 
-The GitHub Actions workflow builds a debug APK on pushes to `main` and on manual dispatch. Download `RED-JOKER-VPN-APK` from the completed workflow's artifacts.
+The GitHub Actions workflow builds a debug APK on pushes and on manual dispatch. Download `RED-JOKER-VPN-APK` from the completed workflow's artifacts.
 
 To build locally with Android SDK platform 35 and Gradle 8.7:
 

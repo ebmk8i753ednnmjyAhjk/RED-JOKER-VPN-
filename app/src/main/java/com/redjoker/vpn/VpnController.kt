@@ -6,11 +6,11 @@ import android.os.Looper
 import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
 
 enum class ConnectionState {
     CONNECTING,
@@ -23,7 +23,9 @@ data class ConnectionSnapshot(
     val state: ConnectionState,
     val message: String,
     val receivedBytes: Long = 0,
-    val sentBytes: Long = 0
+    val sentBytes: Long = 0,
+    val pingMillis: Long? = null,
+    val publicIp: String? = null
 )
 
 class VpnController(
@@ -43,22 +45,32 @@ class VpnController(
 
     private var backend: GoBackend? = null
     @Volatile private var connected = false
+    @Volatile private var latestPublicIp: String? = null
 
-    fun connect(config: Config) {
+    fun connect(config: Config, serverName: String, timeoutSeconds: Int) {
         val request = generation.incrementAndGet()
-        publish(ConnectionSnapshot(ConnectionState.CONNECTING, "Starting secure tunnel"))
+        latestPublicIp = null
+        publish(ConnectionSnapshot(ConnectionState.CONNECTING, "Starting WireGuard tunnel"))
         executor.execute {
+            var backendForCleanup: GoBackend? = null
             try {
                 val activeBackend = backend ?: GoBackend(appContext).also { backend = it }
+                backendForCleanup = activeBackend
                 val connectedAt = System.currentTimeMillis()
                 activeBackend.setState(tunnel, Tunnel.State.UP, config)
-                sendHandshakeTrigger(config)
+                Thread { requestPublicIp(request) }.apply {
+                    name = "red-joker-public-ip"
+                    isDaemon = true
+                    start()
+                }
 
-                val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
+                val deadline = System.currentTimeMillis() + timeoutSeconds.coerceIn(5, 120) * 1_000L
                 var handshakeSeen = false
+                var lastPing = 0L
+                var pingCheckedAt = 0L
                 while (System.currentTimeMillis() < deadline && generation.get() == request) {
                     if (activeBackend.getState(tunnel) != Tunnel.State.UP) {
-                        throw IllegalStateException("The VPN service stopped before connecting")
+                        throw IllegalStateException("WireGuard tunnel stopped before a peer handshake")
                     }
 
                     val stats = activeBackend.getStatistics(tunnel)
@@ -69,14 +81,9 @@ class VpnController(
                     if (recentHandshake) {
                         handshakeSeen = true
                         connected = true
-                        publish(
-                            ConnectionSnapshot(
-                                ConnectionState.CONNECTED,
-                                "WireGuard handshake verified",
-                                stats.totalRx(),
-                                stats.totalTx()
-                            )
-                        )
+                        lastPing = probeEndpoint(config)
+                        pingCheckedAt = System.currentTimeMillis()
+                        publishSnapshot(activeBackend, ConnectionState.CONNECTED, serverName, lastPing)
                         break
                     }
                     Thread.sleep(POLL_INTERVAL_MS)
@@ -90,32 +97,39 @@ class VpnController(
                 if (!handshakeSeen) {
                     activeBackend.setState(tunnel, Tunnel.State.DOWN, null)
                     connected = false
-                    throw IllegalStateException("No WireGuard handshake. Check the profile and peer.")
+                    throw IllegalStateException("No WireGuard handshake received before timeout")
                 }
 
                 while (generation.get() == request && activeBackend.getState(tunnel) == Tunnel.State.UP) {
-                    val stats = activeBackend.getStatistics(tunnel)
-                    publish(
-                        ConnectionSnapshot(
-                            ConnectionState.CONNECTED,
-                            "WireGuard handshake verified",
-                            stats.totalRx(),
-                            stats.totalTx()
-                        )
-                    )
+                    if (System.currentTimeMillis() - pingCheckedAt >= PING_REFRESH_MS) {
+                        lastPing = probeEndpoint(config)
+                        pingCheckedAt = System.currentTimeMillis()
+                    }
+                    publishSnapshot(activeBackend, ConnectionState.CONNECTED, serverName, lastPing)
                     Thread.sleep(POLL_INTERVAL_MS)
                 }
 
                 if (connected && generation.get() == request) {
                     connected = false
-                    publish(ConnectionSnapshot(ConnectionState.FAILED, "VPN tunnel disconnected"))
+                    publish(ConnectionSnapshot(ConnectionState.FAILED, "WireGuard tunnel disconnected"))
                 }
             } catch (exception: Exception) {
                 connected = false
                 val message = exception.message
                     ?.takeIf { it.isNotBlank() }
-                    ?: "Could not start the VPN tunnel"
-                publish(ConnectionSnapshot(ConnectionState.FAILED, message))
+                    ?: "Could not start the WireGuard tunnel"
+                if (generation.get() == request) {
+                    try {
+                        backendForCleanup?.setState(tunnel, Tunnel.State.DOWN, null)
+                    } catch (stopException: Exception) {
+                        publish(ConnectionSnapshot(
+                            ConnectionState.FAILED,
+                            "$message (also failed to stop tunnel: ${stopException.message ?: "unknown error"})"
+                        ))
+                        return@execute
+                    }
+                    publish(ConnectionSnapshot(ConnectionState.FAILED, message))
+                }
             }
         }
     }
@@ -139,21 +153,57 @@ class VpnController(
         }
     }
 
-    private fun sendHandshakeTrigger(config: Config) {
-        val address = config.peers
-            .asSequence()
-            .flatMap { it.allowedIps.asSequence() }
-            .map { it.address }
-            .firstOrNull()
-            ?: return
-        val addressBytes = address.address
-        val target = if (addressBytes.all { it == 0.toByte() }) {
-            InetAddress.getByName(if (addressBytes.size == 4) "1.1.1.1" else "2606:4700:4700::1111")
-        } else {
-            InetAddress.getByAddress(addressBytes)
+    private fun publishSnapshot(
+        activeBackend: GoBackend,
+        state: ConnectionState,
+        serverName: String,
+        ping: Long
+    ) {
+        val stats = activeBackend.getStatistics(tunnel)
+        publish(
+            ConnectionSnapshot(
+                state = state,
+                message = "Connected to $serverName",
+                receivedBytes = stats.totalRx(),
+                sentBytes = stats.totalTx(),
+                pingMillis = ping.takeIf { it >= 0 },
+                publicIp = latestPublicIp
+            )
+        )
+    }
+
+    private fun requestPublicIp(request: Int) {
+        var connection: HttpsURLConnection? = null
+        try {
+            connection = URL(PUBLIC_IP_URL).openConnection() as HttpsURLConnection
+            connection.connectTimeout = PUBLIC_IP_TIMEOUT_MS
+            connection.readTimeout = PUBLIC_IP_TIMEOUT_MS
+            connection.requestMethod = "GET"
+            connection.setRequestProperty("Accept", "text/plain")
+            connection.inputStream.bufferedReader().use { reader ->
+                val address = reader.readText().trim()
+                require(address.matches(Regex("[0-9a-fA-F:.]{3,45}"))) {
+                    "Public IP lookup returned an invalid address"
+                }
+                if (generation.get() == request) latestPublicIp = address
+            }
+        } catch (_: Exception) {
+            // Public-IP display is optional; the WireGuard handshake remains authoritative.
+        } finally {
+            connection?.disconnect()
         }
-        DatagramSocket().use { socket ->
-            socket.send(DatagramPacket(byteArrayOf(0), 1, target, HANDSHAKE_TRIGGER_PORT))
+    }
+
+    private fun probeEndpoint(config: Config): Long {
+        val endpoint = config.peers.firstOrNull()?.endpoint?.orElse(null) ?: return -1
+        return try {
+            val address = endpoint.resolved.orElse(null) ?: InetAddress.getByName(endpoint.host)
+            val startedAt = System.nanoTime()
+            if (!address.isReachable(PING_TIMEOUT_MS)) return -1
+            val elapsed = (System.nanoTime() - startedAt) / 1_000_000L
+            if (elapsed < PING_TIMEOUT_MS) elapsed else -1
+        } catch (_: Exception) {
+            -1
         }
     }
 
@@ -162,9 +212,11 @@ class VpnController(
     }
 
     companion object {
-        private const val HANDSHAKE_TIMEOUT_MS = 25_000L
         private const val POLL_INTERVAL_MS = 1_000L
         private const val CLOCK_SKEW_TOLERANCE_MS = 2_000L
-        private const val HANDSHAKE_TRIGGER_PORT = 9
+        private const val PING_TIMEOUT_MS = 1_500
+        private const val PING_REFRESH_MS = 10_000L
+        private const val PUBLIC_IP_TIMEOUT_MS = 4_000
+        private const val PUBLIC_IP_URL = "https://api.ipify.org"
     }
 }
