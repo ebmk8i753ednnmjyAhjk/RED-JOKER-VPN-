@@ -1,18 +1,18 @@
-# RJ JOKER VPN
+# RED JOKER VPN
 
-An Android WireGuard client with Home, Usage, Logs, and Settings screens. It uses the official WireGuard Android tunnel backend; it does not pretend a connection succeeded before a peer handshake is reported.
+An Android client for WireGuard with Home, Usage, Logs, and Settings screens. The interface follows the supplied Hokage VPN screen layouts with RED JOKER branding and red accents.
 
-## Configure a server
+## VPN protocol and servers
 
-This repository does not operate VPN servers. Select a location, open Settings, and enter the WireGuard server endpoint, server public key, allowed IPs, DNS, and client tunnel address from a server you control or are authorized to use. Copy the app's generated public key into that server's peer configuration before connecting. The app creates its WireGuard keypair on first launch and encrypts the private key using Android Keystore (AES-GCM).
+The current app uses WireGuard's Android `GoBackend`; it does not implement VLESS. Server locations are labels only and no VPN endpoints are included. Select a location and enter the authorized WireGuard server details from the server-selection flow. Register the generated client public key with that server before connecting. The app generates a WireGuard keypair on first launch and encrypts its private key with Android Keystore.
 
-The country names are location labels only; no server endpoints are provisioned in the app. Ping appears only when the endpoint responds to an ICMP reachability probe. Public-IP lookup and speed testing require a working tunnel and contact the configured HTTPS test services. Usage history and app preferences are stored locally.
+The app only reports Connected after the WireGuard backend reports a recent peer handshake. Ping values only appear when the endpoint responds to an ICMP reachability probe. Public IP lookup and speed testing use HTTPS services and require a working tunnel. Usage history, device ID, and settings are stored locally.
 
 ## Build
 
-The GitHub Actions workflow builds a debug APK on pushes and on manual dispatch. Download `RED-JOKER-VPN-APK` from the completed workflow's artifacts.
+GitHub Actions builds a debug APK on pushes and on manual dispatch. Download the `RED-JOKER-VPN-APK` artifact from the completed workflow.
 
-To build locally with Android SDK platform 35 and Gradle 8.7:
+For local builds, use Android SDK platform 35 and Gradle 8.7:
 
 ```sh
 gradle assembleDebug

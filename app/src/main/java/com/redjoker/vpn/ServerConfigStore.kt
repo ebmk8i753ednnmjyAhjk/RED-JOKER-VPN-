@@ -21,7 +21,7 @@ class ServerConfigStore(context: Context) {
         endpoint = get(server, "endpoint"),
         serverPublicKey = get(server, "public_key"),
         allowedIps = get(server, "allowed_ips").ifBlank { "0.0.0.0/0, ::/0" },
-        dns = get(server, "dns").ifBlank { "1.1.1.1" },
+        dns = get(server, "dns"),
         clientAddress = get(server, "client_address").ifBlank { "10.66.0.2/32" }
     )
 

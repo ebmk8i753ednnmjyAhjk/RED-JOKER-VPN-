@@ -18,17 +18,15 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.net.InetAddress
 import java.net.URL
 import java.text.DecimalFormat
 import java.util.Locale
@@ -46,7 +44,7 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var connectionState = ConnectionState.DISCONNECTED
-    private var connectionMessage = "Choose a server and configure its WireGuard details"
+    private var connectionMessage = "Not connected"
     private var activeServer = ""
     private var selectedServer = "South Africa"
     private var selectedTab = TAB_HOME
@@ -58,6 +56,7 @@ class MainActivity : Activity() {
     private var publicIp: String? = null
     private var downloadSpeed = 0.0
     private var uploadSpeed = 0.0
+    private val speedHistory = java.util.ArrayDeque<Float>()
     private var previousRx = 0L
     private var previousTx = 0L
     private var previousSampleAt = 0L
@@ -77,13 +76,6 @@ class MainActivity : Activity() {
     private var usageDownloadSpeed: TextView? = null
     private var usageUploadSpeed: TextView? = null
     private var graphView: UsageGraphView? = null
-    private var configEndpoint: EditText? = null
-    private var configPublicKey: EditText? = null
-    private var configAllowedIps: EditText? = null
-    private var configDns: EditText? = null
-    private var configClientAddress: EditText? = null
-    private var dataLimitInput: EditText? = null
-    private var validThroughInput: EditText? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,8 +84,13 @@ class MainActivity : Activity() {
         configStore = ServerConfigStore(this)
         secureKeyStore = SecureKeyStore(this)
         controller = VpnController(this, ::onConnectionUpdate)
-        darkMode = preferences.getBoolean(KEY_DARK_MODE, true)
-        selectedServer = preferences.getString(KEY_SERVER, SERVERS.first()) ?: SERVERS.first()
+        darkMode = when (preferences.getInt(KEY_THEME, THEME_DARK)) {
+            THEME_LIGHT -> false
+            THEME_SYSTEM -> isSystemDark()
+            else -> true
+        }
+        selectedServer = preferences.getString(KEY_SERVER, "") ?: ""
+        retryCount = 0
         selectedTab = savedInstanceState?.getInt(STATE_TAB) ?: TAB_HOME
         deviceId()
         secureKeyStore.keyPair()
@@ -149,11 +146,15 @@ class MainActivity : Activity() {
             previousRx = snapshot.receivedBytes
             previousTx = snapshot.sentBytes
             previousSampleAt = now
+            speedHistory.addLast((downloadSpeed + uploadSpeed).toFloat())
+            while (speedHistory.size > GRAPH_SAMPLES) speedHistory.removeFirst()
             usageStore.recordCounters(snapshot.receivedBytes, snapshot.sentBytes)
         } else {
             previousSampleAt = 0
             downloadSpeed = 0.0
             uploadSpeed = 0.0
+            speedHistory.addLast(0f)
+            while (speedHistory.size > GRAPH_SAMPLES) speedHistory.removeFirst()
         }
 
         if (oldState != snapshot.state) {
@@ -170,7 +171,7 @@ class MainActivity : Activity() {
         updateLiveViews()
         if (oldState != snapshot.state || oldIp != publicIp) render()
 
-        if (snapshot.state == ConnectionState.FAILED && preferences.getBoolean(KEY_AUTO_RECONNECT, false)) {
+        if (snapshot.state == ConnectionState.FAILED && preferences.getBoolean(KEY_AUTO_RECONNECT, true)) {
             scheduleReconnect()
         } else if (snapshot.state == ConnectionState.CONNECTED) {
             retryCount = 0
@@ -219,7 +220,7 @@ class MainActivity : Activity() {
         }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(18), dp(20), dp(22))
+            setPadding(dp(14), dp(18), dp(14), dp(22))
         }
         when (selectedTab) {
             TAB_HOME -> renderHome(body)
@@ -247,28 +248,39 @@ class MainActivity : Activity() {
         usageDownloadSpeed = null
         usageUploadSpeed = null
         graphView = null
-        configEndpoint = null
-        configPublicKey = null
-        configAllowedIps = null
-        configDns = null
-        configClientAddress = null
-        dataLimitInput = null
-        validThroughInput = null
     }
 
     private fun renderHome(body: LinearLayout) {
-        body.addView(brandHeader())
-        body.addView(spacer(18))
+        body.addView(brandHeader(showRefresh = true))
+        body.addView(spacer(16))
 
-        body.addView(card().apply {
-            addView(text("NOTICE", 11f, RED, true))
-            addView(text(
-                "Choose a configured server to start. Your connection is only protected after a real WireGuard handshake.",
-                13f,
-                foreground()
-            ), topMargin(8))
-        })
-        body.addView(spacer(22))
+        if (!preferences.getBoolean(KEY_NOTICE_HIDDEN, false)) {
+            body.addView(card().apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(text("!", 22f, RED, true), LinearLayout.LayoutParams(dp(28), WRAP).apply {
+                    rightMargin = dp(12)
+                })
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(text("Notice", 12f, muted(), true))
+                    addView(text(
+                        "Welcome to RED JOKER VPN. Enjoy fast and secure browsing.",
+                        13f,
+                        foreground(),
+                        true
+                    ), topMargin(4))
+                }, LinearLayout.LayoutParams(0, WRAP, 1f))
+                addView(text("×", 25f, muted(), true).apply {
+                    isClickable = true
+                    setOnClickListener {
+                        preferences.edit().putBoolean(KEY_NOTICE_HIDDEN, true).apply()
+                        render()
+                    }
+                }, LinearLayout.LayoutParams(dp(28), WRAP))
+            })
+            body.addView(spacer(14))
+        }
 
         val power = FrameLayout(this).apply {
             foregroundGravity = Gravity.CENTER
@@ -276,89 +288,94 @@ class MainActivity : Activity() {
             isFocusable = true
             setOnClickListener { onPowerPressed() }
         }
-        val powerSize = dp(186)
+        val powerSize = dp(180)
         val center = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(
-                    if (connectionState == ConnectionState.CONNECTED) 0xFF174E39.toInt() else 0xFF391310.toInt(),
-                    color(PANEL_DARK, PANEL_LIGHT)
-                )
-            ).apply {
-                shape = GradientDrawable.OVAL
-                setStroke(dp(3), if (connectionState == ConnectionState.CONNECTED) GREEN else RED)
-            }
-            elevation = dp(12).toFloat()
+            background = rounded(
+                color(BACKGROUND_DARK, BACKGROUND_LIGHT),
+                120f,
+                if (connectionState == ConnectionState.CONNECTED) GREEN else color(STROKE_DARK, STROKE_LIGHT)
+            ).apply { setStroke(dp(7), if (connectionState == ConnectionState.CONNECTED) GREEN else color(STROKE_DARK, STROKE_LIGHT)) }
         }
         center.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_round_logo)
-            contentDescription = "RJ Joker VPN logo"
-        }, LinearLayout.LayoutParams(dp(54), dp(54)))
+            setImageResource(R.drawable.ic_power_button)
+            contentDescription = "Connect or disconnect VPN"
+            imageTintList = android.content.res.ColorStateList.valueOf(
+                if (connectionState == ConnectionState.CONNECTED) GREEN else muted()
+            )
+        }, LinearLayout.LayoutParams(dp(74), dp(74)))
         powerButton = text(
             when (connectionState) {
                 ConnectionState.CONNECTING -> "CANCEL"
                 ConnectionState.CONNECTED -> "DISCONNECT"
                 else -> "CONNECT"
-            },
-            12f,
-            foreground(),
-            true
-        ).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(8), dp(10), 0)
-        }
+            }, 10f, muted(), true
+        ).apply { gravity = Gravity.CENTER; visibility = View.GONE }
         center.addView(powerButton)
         val centerParams = FrameLayout.LayoutParams(powerSize, powerSize, Gravity.CENTER)
         power.addView(center, centerParams)
-        body.addView(power, LinearLayout.LayoutParams(MATCH, powerSize + dp(18)))
+        body.addView(power, LinearLayout.LayoutParams(MATCH, powerSize + dp(4)))
 
-        homeStatus = text("", 25f, foreground(), true).apply { gravity = Gravity.CENTER }
-        body.addView(homeStatus, topMargin(8))
+        homeStatus = text("", 26f, foreground(), true).apply { gravity = Gravity.CENTER }
+        body.addView(homeStatus, topMargin(12))
         homeSubStatus = text("", 13f, muted()).apply {
             gravity = Gravity.CENTER
             maxLines = 2
         }
-        body.addView(homeSubStatus, topMargin(5))
-        body.addView(spacer(20))
+        body.addView(homeSubStatus, topMargin(4))
+        body.addView(spacer(17))
 
         val server = card().apply {
             isClickable = true
             isFocusable = true
             setOnClickListener { showServerPicker() }
+            setOnLongClickListener {
+                editServerConfig(selectedServer)
+                true
+            }
         }
         val serverRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        serverRow.addView(brandMark(), LinearLayout.LayoutParams(dp(42), dp(42)))
+        serverRow.addView(serverGlobe(), LinearLayout.LayoutParams(dp(60), dp(60)))
         val serverText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        serverText.addView(text("SELECT SERVER", 10f, muted(), true))
-        serverText.addView(text(selectedServer, 17f, foreground(), true), topMargin(4))
+        serverText.addView(text(if (selectedServer.isBlank()) "Select server" else selectedServer, 16f, foreground(), true))
+        serverText.addView(text(if (configStore.configFor(selectedServer).endpoint.isBlank()) "Tap to choose" else "Tap to change", 12f, muted()), topMargin(4))
         serverRow.addView(serverText, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
             leftMargin = dp(12)
         })
-        serverRow.addView(text("CHANGE  ›", 11f, RED, true))
+        serverRow.addView(text("⌄", 24f, muted(), true))
+        server.setPadding(dp(15), dp(12), dp(15), dp(12))
         server.addView(serverRow)
         body.addView(server)
 
-        body.addView(spacer(15))
+        body.addView(spacer(14))
         val stats = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(
-            "PING" to run { homePing = text("—", 17f, foreground(), true); homePing!! },
-            "DOWNLOAD" to run { homeDownload = text("0 B/s", 15f, foreground(), true); homeDownload!! },
-            "UPLOAD" to run { homeUpload = text("0 B/s", 15f, foreground(), true); homeUpload!! }
-        ).forEachIndexed { index, (label, value) ->
-            val stat = card().apply {
-                addView(text(label, 9f, muted(), true))
-                addView(value, topMargin(8))
-            }
-            stats.addView(stat, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
-                if (index > 0) leftMargin = dp(8)
-            })
+        val pingCard = card().apply {
+            addView(text("◷  Ping", 12f, muted(), true))
+            homePing = text("— ms", 20f, foreground(), true)
+            addView(homePing, topMargin(7))
         }
+        stats.addView(pingCard, LinearLayout.LayoutParams(MATCH, WRAP))
         body.addView(stats)
+
+        body.addView(spacer(10))
+        val speeds = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val down = card().apply {
+            addView(text("↓  Download", 12f, muted(), true))
+            homeDownload = text("0 B/s", 19f, BLUE, true)
+            addView(homeDownload, topMargin(6))
+        }
+        val up = card().apply {
+            addView(text("↑  Upload", 12f, muted(), true))
+            homeUpload = text("0 B/s", 19f, GREEN, true)
+            addView(homeUpload, topMargin(6))
+        }
+        speeds.addView(down, LinearLayout.LayoutParams(0, WRAP, 1f))
+        speeds.addView(up, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(10) })
+        body.addView(speeds)
 
         if (connectionState == ConnectionState.CONNECTED) {
             body.addView(spacer(16))
@@ -373,72 +390,118 @@ class MainActivity : Activity() {
     }
 
     private fun renderUsage(body: LinearLayout) {
-        body.addView(pageHeader("Usage", "Your saved WireGuard traffic totals"))
+        body.addView(pageHeader("Usage", ""))
         body.addView(card().apply {
-            addView(text("DATA LIMIT", 10f, muted(), true))
-            dataLimitInput = input(preferences.getString(KEY_DATA_LIMIT, "Unlimited") ?: "Unlimited")
-            dataLimitInput?.hint = "For example: 100 GB"
-            addView(dataLimitInput)
-            addView(
-                text("The app tracks usage locally; it does not enforce a server-side quota.", 11f, muted()),
-                topMargin(5)
-            )
-            addView(text("VALID THROUGH", 10f, muted(), true), topMargin(14))
-            validThroughInput = input(preferences.getString(KEY_VALID_THROUGH, "Not set") ?: "Not set")
-            validThroughInput?.hint = "For example: 2027-12-31"
-            addView(validThroughInput)
-            addView(text("DEVICES", 10f, muted(), true), topMargin(14))
-            addView(text("1 device · this installation", 15f, foreground(), true), topMargin(5))
+            minimumHeight = dp(140)
+            addView(text("DATA LIMIT", 13f, BLUE, true))
+            addView(text(preferences.getString(KEY_DATA_LIMIT, "—") ?: "—", 26f, foreground(), true), topMargin(12))
+            addView(text("Select a server to see its limit\nLinked to this phone's Device ID", 13f, muted()), topMargin(18))
+        })
+        body.addView(spacer(14))
+
+        val infoRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        infoRow.addView(card().apply {
+            minimumHeight = dp(100)
+            addView(text("Valid through", 13f, BLUE, true))
+            addView(text(preferences.getString(KEY_VALID_THROUGH, "—") ?: "—", 22f, foreground(), true), topMargin(9))
+            addView(text("Select server", 12f, muted()), topMargin(5))
+        }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        infoRow.addView(card().apply {
+            minimumHeight = dp(100)
+            addView(text("Devices", 13f, RED_LIGHT, true))
+            addView(text("1", 23f, foreground(), true), topMargin(8))
+            addView(text("This phone", 12f, muted()), topMargin(4))
+        }, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(12) })
+        body.addView(infoRow)
+
+        body.addView(spacer(15))
+        body.addView(card().apply {
+            val topLine = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(text("●", 16f, if (connectionState == ConnectionState.CONNECTED) GREEN else muted()))
+                    val currentSpeed = (downloadSpeed + uploadSpeed).toLong()
+                    val peak = max(currentSpeed, preferences.getLong(KEY_PEAK_SPEED_BYTES, 0L))
+                    if (peak > preferences.getLong(KEY_PEAK_SPEED_BYTES, 0L)) {
+                        preferences.edit().putLong(KEY_PEAK_SPEED_BYTES, peak).apply()
+                    }
+                    addView(text("Peak  ${formatSpeed(peak.toDouble())}", 12f, RED, true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                        background = rounded(color(PANEL_DARK, PANEL_LIGHT), 20f, RED)
+                }, LinearLayout.LayoutParams(WRAP, WRAP).apply {
+                    gravity = Gravity.END
+                    weight = 1f
+                })
+            }
+            addView(topLine)
+
+            addView(spacer(10))
+            val speedCards = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            speedCards.addView(card().apply {
+                background = rounded(color(PANEL_DARK, PANEL_LIGHT), 18f, BLUE)
+                addView(text("↓  DOWNLOAD", 11f, muted(), true))
+                usageDownloadSpeed = text(formatSpeed(downloadSpeed), 17f, BLUE, true)
+                addView(usageDownloadSpeed, topMargin(7))
+                usageReceived = text(formatBytes(usageStore.totals(usagePeriodDays).received), 12f, muted(), true)
+                addView(usageReceived, topMargin(3))
+            }, LinearLayout.LayoutParams(0, WRAP, 1f))
+            speedCards.addView(card().apply {
+                background = rounded(color(PANEL_DARK, PANEL_LIGHT), 18f, RED_LIGHT)
+                addView(text("↑  UPLOAD", 11f, muted(), true))
+                usageUploadSpeed = text(formatSpeed(uploadSpeed), 17f, RED_LIGHT, true)
+                addView(usageUploadSpeed, topMargin(7))
+                usageSent = text(formatBytes(usageStore.totals(usagePeriodDays).sent), 12f, muted(), true)
+                addView(usageSent, topMargin(3))
+            }, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(10) })
+            addView(speedCards)
+
+            addView(spacer(14))
+            graphView = UsageGraphView(this@MainActivity, { speedHistory.toList() }, darkMode)
+            graphView?.background = rounded(color(BACKGROUND_DARK, BACKGROUND_LIGHT), 20f)
+            addView(graphView, LinearLayout.LayoutParams(MATCH, dp(132)))
+
+            val graphLabels = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(text("−40s", 10f, muted(), true), LinearLayout.LayoutParams(0, WRAP, 1f))
+                addView(text("Mid  ${formatSpeed((downloadSpeed + uploadSpeed) / 2)}", 10f, muted(), true), LinearLayout.LayoutParams(0, WRAP, 1f).apply { gravity = Gravity.CENTER })
+                addView(text("−20s", 10f, muted(), true), LinearLayout.LayoutParams(0, WRAP, 1f).apply { gravity = Gravity.CENTER })
+                addView(text(if (connectionState == ConnectionState.CONNECTED) "LIVE" else "IDLE", 10f, muted(), true).apply { gravity = Gravity.END }, LinearLayout.LayoutParams(0, WRAP, 1f))
+            }
+            addView(graphLabels, topMargin(8))
         })
 
         body.addView(spacer(14))
-        val totals = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val receivedCard = card().apply {
-            addView(text("DOWNLOAD", 10f, muted(), true))
-            usageReceived = text("0 B", 21f, foreground(), true)
-            addView(usageReceived, topMargin(8))
-            addView(text("RECEIVED", 9f, muted()), topMargin(4))
+        val periods = listOf(
+            Triple("TODAY", 1, BLUE),
+            Triple("LAST 7 DAYS", 7, RED_LIGHT),
+            Triple("LAST 30 DAYS", 30, BLUE),
+            Triple("ALL TIME", -1, RED_LIGHT)
+        )
+        periods.chunked(2).forEachIndexed { rowIndex, rowItems ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            rowItems.forEachIndexed { index, (label, days, accent) ->
+                val span = if (days == -1) null else days
+                val totals = usageStore.totals(span)
+                val combined = totals.received + totals.sent
+                val periodCard = card().apply {
+                    minimumHeight = dp(100)
+                    isClickable = true
+                    setOnClickListener {
+                        usagePeriodDays = span
+                        render()
+                    }
+                    addView(text(label, 12f, accent, true))
+                    addView(text(formatBytes(combined), 23f, foreground(), true), topMargin(8))
+                    addView(text("↑ ${formatBytes(totals.sent)}  ↓ ${formatBytes(totals.received)}", 11f, muted(), true), topMargin(5))
+                }
+                row.addView(periodCard, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
+                    if (index > 0) leftMargin = dp(12)
+                })
+            }
+            body.addView(row)
+            if (rowIndex == 0) body.addView(spacer(12))
         }
-        val sentCard = card().apply {
-            addView(text("UPLOAD", 10f, muted(), true))
-            usageSent = text("0 B", 21f, foreground(), true)
-            addView(usageSent, topMargin(8))
-            addView(text("SENT", 9f, muted()), topMargin(4))
-        }
-        totals.addView(receivedCard, LinearLayout.LayoutParams(0, WRAP, 1f))
-        totals.addView(sentCard, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(10) })
-        body.addView(totals)
-
-        body.addView(spacer(12))
-        val speedCards = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val downCard = card().apply {
-            addView(text("LIVE DOWNLOAD", 9f, muted(), true))
-            usageDownloadSpeed = text("0 B/s", 16f, foreground(), true)
-            addView(usageDownloadSpeed, topMargin(7))
-        }
-        val upCard = card().apply {
-            addView(text("LIVE UPLOAD", 9f, muted(), true))
-            usageUploadSpeed = text("0 B/s", 16f, foreground(), true)
-            addView(usageUploadSpeed, topMargin(7))
-        }
-        speedCards.addView(downCard, LinearLayout.LayoutParams(0, WRAP, 1f))
-        speedCards.addView(upCard, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(10) })
-        body.addView(speedCards)
-
-        body.addView(spacer(16))
-        body.addView(periodPicker())
-        body.addView(spacer(12))
-        graphView = UsageGraphView(this, usageStore, usagePeriodDays, darkMode)
-        body.addView(graphView, LinearLayout.LayoutParams(MATCH, dp(155)))
-        body.addView(spacer(10))
-        body.addView(actionButton("Save usage details", true) {
-            preferences.edit()
-                .putString(KEY_DATA_LIMIT, dataLimitInput?.text?.toString()?.trim().orEmpty())
-                .putString(KEY_VALID_THROUGH, validThroughInput?.text?.toString()?.trim().orEmpty())
-                .apply()
-            logStore.add("Usage details saved")
-            toast("Usage details saved")
-        })
     }
 
     private fun periodPicker(): View {
@@ -470,151 +533,207 @@ class MainActivity : Activity() {
     }
 
     private fun renderLogs(body: LinearLayout) {
-        body.addView(pageHeader("Logs", "Connection events saved on this device"))
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        actions.addView(actionButton("Copy", false) {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(brandMark(), LinearLayout.LayoutParams(dp(48), dp(48)))
+        header.addView(text("Logs", 24f, foreground(), true), LinearLayout.LayoutParams(0, WRAP, 1f).apply {
+            leftMargin = dp(12)
+        })
+        header.addView(actionButton("Copy", false) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("RED JOKER VPN logs", logStore.entries().joinToString("\n")))
             toast("Logs copied")
-        }, LinearLayout.LayoutParams(0, WRAP, 1f))
-        actions.addView(actionButton("Clear", false) {
+        }.apply { setPadding(dp(10), dp(9), dp(10), dp(9)) })
+        header.addView(actionButton("Clear", false) {
             logStore.clear()
-            logStore.add("Logs cleared")
             render()
-        }, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(10) })
-        body.addView(actions)
-        body.addView(spacer(14))
+        }.apply { setPadding(dp(10), dp(9), dp(10), dp(9)) }, LinearLayout.LayoutParams(WRAP, WRAP).apply {
+            leftMargin = dp(8)
+        })
+        body.addView(header)
+        body.addView(spacer(17))
         val events = logStore.entries().asReversed()
-        if (events.isEmpty()) {
-            body.addView(card().apply { addView(text("No events recorded yet.", 14f, muted())) })
-        } else {
+        body.addView(card().apply {
+            minimumHeight = dp(460)
+            if (events.isEmpty()) {
+                gravity = Gravity.CENTER
+                addView(text(
+                    "No logs yet.\nTap Connect on Home to start logging.",
+                    14f,
+                    muted()
+                ).apply { gravity = Gravity.CENTER })
+            } else {
             events.forEachIndexed { index, event ->
-                body.addView(card().apply {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.TOP
+                    addView(text("•", 16f, RED, true), LinearLayout.LayoutParams(dp(20), WRAP))
                     addView(text(event, 13f, foreground()))
                 })
-                if (index != events.lastIndex) body.addView(spacer(8))
+                if (index != events.lastIndex) addView(spacer(10))
             }
-        }
+            }
+        })
     }
 
     private fun renderSettings(body: LinearLayout) {
-        body.addView(brandHeader())
-        body.addView(text("Settings", 27f, foreground(), true), topMargin(18))
-        body.addView(text("Manage your app and WireGuard server", 13f, muted()), topMargin(5))
-        body.addView(spacer(17))
-
-        body.addView(actionButton("Log in", false) {
-            alert("Login", "Account login needs a RED JOKER authentication service. No account backend is configured in this app.")
+        settingsBody = body
+        body.addView(settingsTitle())
+        sectionTitle("ACCOUNT & DEVICE")
+        val account = groupCard()
+        account.addView(settingRow("♙", "Log in", "Not signed in", "›") {
+            alert("Log in", "Account login is unavailable because this client has no RED JOKER account service.")
         })
-        body.addView(spacer(12))
+        account.addView(divider())
+        account.addView(settingRow("▯", "Device ID", "REDJOKER-${deviceId()}", "▢") {
+            copyText("Device ID", "REDJOKER-${deviceId()}")
+        })
+        body.addView(account)
 
-        body.addView(card().apply {
-            addView(text("DEVICE ID", 10f, muted(), true))
-            addView(text(deviceId(), 15f, foreground(), true), topMargin(7))
-            addView(actionButton("Copy device ID", false) { copyText("Device ID", deviceId()) }, topMargin(10))
-            addView(text("WIREGUARD PUBLIC KEY", 10f, muted(), true), topMargin(14))
-            addView(text(secureKeyStore.publicKey(), 12f, foreground()), topMargin(7))
-            addView(actionButton("Copy public key", false) {
-                copyText("WireGuard public key", secureKeyStore.publicKey())
-            }, topMargin(10))
+        sectionTitle("THEME")
+        body.addView(groupCard().apply {
+            themeChoice(this, "Light", THEME_LIGHT)
+            addView(divider())
+            themeChoice(this, "Dark", THEME_DARK)
+            addView(divider())
+            themeChoice(this, "System", THEME_SYSTEM)
         })
 
-        body.addView(spacer(12))
-        body.addView(card().apply {
-            addView(text("APPEARANCE", 10f, muted(), true))
-            addView(switchRow("Dark theme", "Use the red and black appearance", darkMode) { enabled ->
-                darkMode = enabled
-                preferences.edit().putBoolean(KEY_DARK_MODE, enabled).apply()
+        sectionTitle("LANGUAGE")
+        body.addView(groupCard().apply {
+            addView(settingRow("文", "Language", preferences.getString(KEY_LANGUAGE_NAME, "English") ?: "English", "›") {
+                android.app.AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Language")
+                    .setItems(arrayOf("English")) { _, _ ->
+                        preferences.edit().putString(KEY_LANGUAGE_NAME, "English").apply()
+                        render()
+                    }
+                    .show()
+            })
+        })
+
+        sectionTitle("CONNECTION")
+        body.addView(groupCard().apply {
+            addView(settingRow(
+                "↻",
+                "Auto-Reconnect",
+                "Reconnect after a drop",
+                if (preferences.getBoolean(KEY_AUTO_RECONNECT, true)) "ON" else "OFF"
+            ) {
+                val enabled = !preferences.getBoolean(KEY_AUTO_RECONNECT, true)
+                preferences.edit().putBoolean(KEY_AUTO_RECONNECT, enabled).apply()
                 render()
             })
-            addView(text("LANGUAGE", 10f, muted(), true), topMargin(12))
-            addView(languageSpinner())
-        })
-
-        body.addView(spacer(12))
-        body.addView(card().apply {
-            addView(text("CONNECTION", 10f, muted(), true))
-            addView(switchRow(
-                "Auto-reconnect",
-                "Retry after an unexpected tunnel failure",
-                preferences.getBoolean(KEY_AUTO_RECONNECT, false)
-            ) { enabled ->
-                preferences.edit().putBoolean(KEY_AUTO_RECONNECT, enabled).apply()
+            addView(divider())
+            addView(retrySettingRow())
+            addView(divider())
+            addView(settingRow("⬡", "Background protection", "Battery, auto-start and always-on VPN", "›") {
+                try {
+                    startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))
+                } catch (_: Exception) {
+                    alert("Background protection", "Open Android Settings → VPN to configure always-on VPN and battery permissions.")
+                }
             })
-            addView(text("Reconnect retries", 12f, muted()), topMargin(10))
-            val retryField = input(preferences.getInt(KEY_RETRIES, 3).toString()).apply {
-                inputType = android.text.InputType.TYPE_CLASS_NUMBER
-                hint = "1–10"
-                setOnFocusChangeListener { _, hasFocus ->
-                    if (!hasFocus) saveRetryLimit(this.text.toString())
+            addView(divider())
+            addView(settingRow("⌁", "Share VPN", "Wi-Fi Direct or phone hotspot", "›") {
+                try {
+                    startActivity(Intent(android.provider.Settings.ACTION_TETHER_SETTINGS))
+                } catch (_: Exception) {
+                    startActivity(Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
                 }
-            }
-            addView(retryField)
-            addView(
-                text("Server ping uses ICMP; some servers block it, so no result may be shown.", 11f, muted()),
-                topMargin(7)
-            )
+            })
         })
 
-        body.addView(spacer(12))
-        body.addView(serverConfigCard())
+        sectionTitle("NETWORK")
+        body.addView(groupCard().apply {
+            addView(settingRow("◎", "DNS", dnsLabel(), "›") { showDnsPicker() })
+        })
 
-        body.addView(spacer(12))
-        body.addView(actionButton("Run speed test", true) { runSpeedTest() })
-        body.addView(spacer(12))
-        body.addView(actionButton("About RED JOKER VPN", false) {
-            alert(
-                "RJ JOKER VPN",
-                "Version 1.0\nWireGuard client powered by the WireGuard Android tunnel library.\n\nThis app is a client. It does not provide VPN servers or account service."
-            )
+        sectionTitle("TOOLS")
+        body.addView(groupCard().apply {
+            addView(settingRow("◴", "Speed test", null, "›") { runSpeedTest() })
+        })
+
+        sectionTitle("ABOUT")
+        body.addView(groupCard().apply {
+            addView(settingRow("ⓘ", "About", "RED JOKER VPN · Version 1.0", "›") {
+                alert("About", "RED JOKER VPN\nVersion 1.0")
+            })
         })
     }
 
-    private fun serverConfigCard(): View {
-        val config = configStore.configFor(selectedServer)
-        val container = card()
-        container.addView(text("SERVER CONFIG · $selectedServer", 10f, RED, true))
-        container.addView(text("Use details from a WireGuard server you control or are authorized to use.", 11f, muted()), topMargin(7))
-        configEndpoint = settingInput(container, "Endpoint", config.endpoint, "vpn.example.com:51820")
-        configPublicKey = settingInput(container, "Server public key", config.serverPublicKey, "Base64 WireGuard key")
-        configAllowedIps = settingInput(container, "Allowed IPs", config.allowedIps, "0.0.0.0/0, ::/0")
-        configDns = settingInput(container, "DNS", config.dns, "1.1.1.1")
-        configClientAddress = settingInput(container, "Client tunnel address", config.clientAddress, "10.66.0.2/32")
-        container.addView(actionButton("Save server configuration", true) {
-            val newConfig = ServerConfig(
-                endpoint = configEndpoint?.text?.toString().orEmpty(),
-                serverPublicKey = configPublicKey?.text?.toString().orEmpty(),
-                allowedIps = configAllowedIps?.text?.toString().orEmpty(),
-                dns = configDns?.text?.toString().orEmpty(),
-                clientAddress = configClientAddress?.text?.toString().orEmpty()
-            )
-            configStore.save(selectedServer, newConfig)
-            logStore.add("WireGuard configuration saved for $selectedServer")
-            toast("Server configuration saved")
-        }, topMargin(12))
-        return container
-    }
-
-    private fun settingInput(parent: LinearLayout, label: String, value: String, hint: String): EditText {
-        parent.addView(text(label, 11f, muted()), topMargin(11))
-        val field = input(value).apply { this.hint = hint }
-        parent.addView(field, topMargin(5))
-        return field
-    }
-
-    private fun languageSpinner(): Spinner {
-        val languages = listOf("English", "Español", "Français")
-        val spinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, languages)
-            setSelection(preferences.getInt(KEY_LANGUAGE, 0).coerceIn(languages.indices))
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    preferences.edit().putInt(KEY_LANGUAGE, position).apply()
-                }
+    private fun editServerConfig(server: String) {
+        val current = configStore.configFor(server)
+        val fields = listOf(
+            "Endpoint" to input(current.endpoint).apply { hint = "vpn.example.com:51820" },
+            "Server public key" to input(current.serverPublicKey).apply { hint = "Base64 WireGuard public key" },
+            "Allowed IPs" to input(current.allowedIps).apply { hint = "0.0.0.0/0, ::/0" },
+            "DNS" to input(current.dns).apply { hint = "Automatic or 1.1.1.1" },
+            "Client address" to input(current.clientAddress).apply { hint = "10.66.0.2/32" }
+        )
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(text("Enter details from your authorized WireGuard server.", 12f, muted()))
+            fields.forEach { (label, field) ->
+                addView(text(label, 11f, muted(), true), topMargin(10))
+                addView(field, topMargin(3))
             }
         }
-        return spinner
+        android.app.AlertDialog.Builder(this)
+            .setTitle("$server server")
+            .setView(form)
+            .setPositiveButton("Save") { _, _ ->
+                configStore.save(
+                    server,
+                    ServerConfig(
+                        endpoint = fields[0].second.text.toString(),
+                        serverPublicKey = fields[1].second.text.toString(),
+                        allowedIps = fields[2].second.text.toString(),
+                        dns = fields[3].second.text.toString(),
+                        clientAddress = fields[4].second.text.toString()
+                    )
+                )
+                logStore.add("WireGuard server details saved for $server")
+                toast("Server details saved")
+                render()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun refreshStatus(button: View) {
+        button.animate().rotationBy(360f).setDuration(550L).start()
+        if (connectionState == ConnectionState.CONNECTED) {
+            controller.refresh()
+            logStore.add("Refreshed ping, public IP and WireGuard statistics")
+        } else {
+            logStore.add("Refreshed server list and connection statistics")
+            val endpoint = configStore.configFor(selectedServer).endpoint
+            if (endpoint.isNotBlank()) {
+                Thread({
+                    val measuredPing = try {
+                        val parsed = com.wireguard.config.InetEndpoint.parse(endpoint)
+                        val resolved = parsed.resolved.orElse(null)?.host ?: parsed.host
+                        val address = InetAddress.getByName(resolved)
+                        val startedAt = System.nanoTime()
+                        if (!address.isReachable(1_500)) -1L
+                        else (System.nanoTime() - startedAt) / 1_000_000L
+                    } catch (_: Exception) {
+                        -1L
+                    }
+                    runOnUiThread {
+                        pingMillis = measuredPing.takeIf { it >= 0 }
+                        if (pingMillis == null) preferences.edit().remove(pingKey(selectedServer)).apply()
+                        else preferences.edit().putLong(pingKey(selectedServer), pingMillis!!).apply()
+                        homePing?.text = pingMillis?.let { "$it ms" } ?: "— ms"
+                    }
+                }, "red-joker-ping-refresh").start()
+            }
+        }
+        toast("Refreshed")
     }
 
     private fun switchRow(
@@ -648,16 +767,24 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun brandHeader(): View {
+    private fun brandHeader(showRefresh: Boolean = false): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        row.addView(brandMark(), LinearLayout.LayoutParams(dp(52), dp(52)))
+        row.addView(brandMark(), LinearLayout.LayoutParams(dp(36), dp(36)))
         val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         names.addView(text("RJ JOKER VPN", 20f, foreground(), true))
-        names.addView(text("PRIVATE NETWORK", 9f, muted(), true), topMargin(4))
-        row.addView(names, LinearLayout.LayoutParams(WRAP, WRAP).apply { leftMargin = dp(12) })
+        row.addView(names, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(12) })
+        if (showRefresh) {
+            row.addView(text("⟳", 34f, foreground()).apply {
+                gravity = Gravity.CENTER
+                contentDescription = "Refresh VPN statistics"
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { refreshStatus(this) }
+            }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        }
         return row
     }
 
@@ -677,7 +804,11 @@ class MainActivity : Activity() {
             .setItems(rows) { _, index ->
                 selectedServer = SERVERS[index]
                 preferences.edit().putString(KEY_SERVER, selectedServer).apply()
-                render()
+                if (configStore.configFor(selectedServer).endpoint.isBlank()) {
+                    editServerConfig(selectedServer)
+                } else {
+                    render()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -721,7 +852,7 @@ class MainActivity : Activity() {
         logStore.add("Auto-reconnect attempt $attempt of ${retryLimit()} in 3 seconds")
         mainHandler.postDelayed({
             autoReconnectInProgress = false
-            if (preferences.getBoolean(KEY_AUTO_RECONNECT, false) &&
+            if (preferences.getBoolean(KEY_AUTO_RECONNECT, true) &&
                 connectionState == ConnectionState.FAILED
             ) {
                 startTunnel(selectedServer)
@@ -729,7 +860,7 @@ class MainActivity : Activity() {
         }, 3_000L)
     }
 
-    private fun retryLimit(): Int = preferences.getInt(KEY_RETRIES, 3).coerceIn(1, 10)
+    private fun retryLimit(): Int = preferences.getInt(KEY_RETRIES, 2).coerceIn(1, 10)
 
     private fun saveRetryLimit(raw: String) {
         val retries = raw.toIntOrNull()?.coerceIn(1, 10) ?: 3
@@ -784,36 +915,213 @@ class MainActivity : Activity() {
     }
 
     private fun pageHeader(title: String, subtitle: String): View {
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        column.addView(brandHeader())
-        column.addView(text(title, 25f, foreground(), true), topMargin(17))
-        column.addView(text(subtitle, 12f, muted()), topMargin(5))
-        column.addView(spacer(17))
-        return column
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(brandMark(), LinearLayout.LayoutParams(dp(48), dp(48)))
+            addView(text(title, 25f, BLUE, true), LinearLayout.LayoutParams(WRAP, WRAP).apply {
+                leftMargin = dp(12)
+            })
+        }.also { view -> view.layoutParams = topMargin(4) }
+    }
+
+    private fun settingsTitle(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(brandMark(), LinearLayout.LayoutParams(dp(36), dp(36)))
+        addView(text("Settings", 27f, foreground(), true), LinearLayout.LayoutParams(WRAP, WRAP).apply {
+            leftMargin = dp(14)
+        })
+    }
+
+    private fun sectionTitle(label: String) {
+        val title = text(label, 12f, RED, true).apply {
+            letterSpacing = .06f
+        }
+        val params = topMargin(21)
+        params.bottomMargin = dp(9)
+        settingsBody?.addView(title, params)
+    }
+
+    private var settingsBody: LinearLayout? = null
+
+    private fun groupCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, 0, 0, 0)
+        background = rounded(color(PANEL_DARK, PANEL_LIGHT), 22f, color(STROKE_DARK, STROKE_LIGHT))
+        clipToOutline = true
+    }
+
+    private fun settingRow(
+        symbol: String,
+        title: String,
+        subtitle: String?,
+        trailing: String,
+        action: () -> Unit
+    ): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        minimumHeight = dp(72)
+        isClickable = true
+        isFocusable = true
+        val icon = TextView(this@MainActivity).apply {
+            text = symbol
+            textSize = 24f
+            gravity = Gravity.CENTER
+            setTextColor(BLUE)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color(0xFF1C2C48.toInt(), 0xFFE8EBEF.toInt()))
+            }
+        }
+        addView(icon, LinearLayout.LayoutParams(dp(48), dp(48)))
+        val labels = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        labels.addView(text(title, 15f, foreground(), true))
+        if (subtitle != null) {
+            labels.addView(text(subtitle, 12f, muted(), true), topMargin(3))
+        }
+        addView(labels, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(16) })
+        addView(text(trailing, 24f, BLUE, true))
+        setOnClickListener { action() }
+    }
+
+    private fun retrySettingRow(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        minimumHeight = dp(76)
+        val icon = TextView(this@MainActivity).apply {
+            text = "⟳"
+            textSize = 24f
+            gravity = Gravity.CENTER
+            setTextColor(BLUE)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color(0xFF1C2C48.toInt(), 0xFFE8EBEF.toInt()))
+            }
+        }
+        addView(icon, LinearLayout.LayoutParams(dp(48), dp(48)))
+        addView(text("Connection\nRetries", 15f, foreground(), true), LinearLayout.LayoutParams(0, WRAP, 1f).apply {
+            leftMargin = dp(16)
+        })
+        var retries = preferences.getInt(KEY_RETRIES, 2).coerceIn(1, 10)
+        val count = text(retries.toString(), 16f, foreground(), true).apply { gravity = Gravity.CENTER }
+        fun update(delta: Int) {
+            retries = (retries + delta).coerceIn(1, 10)
+            count.text = retries.toString()
+            preferences.edit().putInt(KEY_RETRIES, retries).apply()
+        }
+        addView(stepButton("−") { update(-1) })
+        addView(count, LinearLayout.LayoutParams(dp(40), WRAP))
+        addView(stepButton("+") { update(1) })
+    }
+
+    private fun stepButton(label: String, action: () -> Unit): View = text(label, 26f, foreground()).apply {
+        gravity = Gravity.CENTER
+        background = rounded(color(PANEL_DARK, PANEL_LIGHT), 16f, color(STROKE_DARK, STROKE_LIGHT))
+        isClickable = true
+        setOnClickListener { action() }
+        layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+    }
+
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(color(STROKE_DARK, STROKE_LIGHT))
+        layoutParams = LinearLayout.LayoutParams(MATCH, dp(1))
+    }
+
+    private fun themeChoice(parent: LinearLayout, label: String, mode: Int) {
+        val selected = preferences.getInt(KEY_THEME, THEME_DARK) == mode
+        parent.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(17), dp(12), dp(20), dp(12))
+            minimumHeight = dp(64)
+            addView(text(label, 15f, foreground(), true), LinearLayout.LayoutParams(0, WRAP, 1f))
+            if (selected) addView(text("✓", 24f, BLUE, true))
+            isClickable = true
+            setOnClickListener {
+                preferences.edit().putInt(KEY_THEME, mode).apply()
+                darkMode = when (mode) {
+                    THEME_LIGHT -> false
+                    THEME_SYSTEM -> isSystemDark()
+                    else -> true
+                }
+                render()
+            }
+        })
+    }
+
+    private fun isSystemDark(): Boolean =
+        resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+
+    private fun dnsLabel(): String {
+        val dns = configStore.configFor(selectedServer).dns
+        return if (dns.isBlank()) "Automatic" else dns
+    }
+
+    private fun showDnsPicker() {
+        val options = arrayOf("Automatic", "Cloudflare · 1.1.1.1", "Google · 8.8.8.8")
+        android.app.AlertDialog.Builder(this)
+            .setTitle("DNS")
+            .setItems(options) { _, index ->
+                val config = configStore.configFor(selectedServer)
+                configStore.save(
+                    selectedServer,
+                    config.copy(dns = listOf("", "1.1.1.1", "8.8.8.8")[index])
+                )
+                logStore.add("DNS changed to ${options[index]}")
+                render()
+            }
+            .show()
+    }
+
+    private fun serverGlobe(): View = TextView(this).apply {
+        text = "◎"
+        textSize = 32f
+        gravity = Gravity.CENTER
+        setTextColor(BLUE)
+        background = rounded(color(0xFF1C2C48.toInt(), 0xFFE8EBEF.toInt()), 22f)
     }
 
     private fun renderNavigation(): View {
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(8), dp(8), dp(12))
+            setPadding(dp(8), dp(6), dp(8), dp(8))
             setBackgroundColor(color(PANEL_DARK, PANEL_LIGHT))
+            minimumHeight = dp(82)
         }
         listOf(
-            TAB_HOME to "Home",
-            TAB_USAGE to "Usage",
-            TAB_LOGS to "Logs",
-            TAB_SETTINGS to "Settings"
-        ).forEach { (tab, label) ->
-            val item = TextView(this).apply {
-                text = label
-                textSize = 11f
+            Triple(TAB_HOME, "⌂", "Home"),
+            Triple(TAB_USAGE, "▥", "Usage"),
+            Triple(TAB_LOGS, "▤", "Logs"),
+            Triple(TAB_SETTINGS, "☷", "Settings")
+        ).forEach { (tab, icon, label) ->
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setTypeface(null, if (selectedTab == tab) Typeface.BOLD else Typeface.NORMAL)
-                setTextColor(if (selectedTab == tab) RED else muted())
-                setPadding(dp(3), dp(9), dp(3), dp(9))
                 isClickable = true
                 isFocusable = true
+                val iconView = text(icon, 25f, if (selectedTab == tab) Color.WHITE else muted(), true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(17), dp(2), dp(17), dp(2))
+                    if (selectedTab == tab) {
+                        background = GradientDrawable(
+                            GradientDrawable.Orientation.LEFT_RIGHT,
+                            intArrayOf(RED, RED_DARK)
+                        ).apply { cornerRadius = dp(28).toFloat() }
+                    }
+                }
+                addView(iconView)
+                addView(text(label, 11f, if (selectedTab == tab) foreground() else muted(), true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(4), 0, 0)
+                })
                 setOnClickListener {
                     selectedTab = tab
                     render()
@@ -826,8 +1134,8 @@ class MainActivity : Activity() {
 
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(16), dp(15), dp(16), dp(15))
-        background = rounded(color(PANEL_DARK, PANEL_LIGHT), 17f, color(STROKE_DARK, STROKE_LIGHT))
+        setPadding(dp(15), dp(14), dp(15), dp(14))
+        background = rounded(color(PANEL_DARK, PANEL_LIGHT), 22f, color(STROKE_DARK, STROKE_LIGHT))
     }
 
     private fun actionButton(label: String, primary: Boolean, action: () -> Unit): TextView =
@@ -926,38 +1234,44 @@ class MainActivity : Activity() {
 
     private inner class UsageGraphView(
         context: Context,
-        private val store: UsageStore,
-        private val periodDays: Int?,
+        private val samples: () -> List<Float>,
         private val dark: Boolean
     ) : View(context) {
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = RED
+            color = RED_LIGHT
             strokeWidth = dp(2).toFloat()
             style = Paint.Style.STROKE
         }
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (dark) 0x4433CC99 else 0x44F04438
+            color = if (dark) 0x44E62B22 else 0x22E62B22
             style = Paint.Style.FILL
         }
         private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = if (dark) 0xFF30343A.toInt() else 0xFFE2E4E7.toInt()
             strokeWidth = dp(1).toFloat()
         }
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (dark) BACKGROUND_DARK else BACKGROUND_LIGHT
+        }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val graphWidth = width.toFloat()
             val graphHeight = height.toFloat()
-            val values = store.graph(periodDays).map { (it.received + it.sent).toFloat() }
+            canvas.drawRoundRect(0f, 0f, graphWidth, graphHeight, dp(18).toFloat(), dp(18).toFloat(), paint)
+            val recentSamples = samples().takeLast(GRAPH_SAMPLES)
+            val values = (recentSamples + List((GRAPH_SAMPLES - recentSamples.size).coerceAtLeast(0)) { 0f })
             val maxValue = max(values.maxOrNull() ?: 0f, 1f)
             val path = Path()
             values.forEachIndexed { index, value ->
                 val x = if (values.size <= 1) 0f else graphWidth * index / (values.size - 1)
-                val y = graphHeight - graphHeight * (value / maxValue)
+                val y = graphHeight - dp(5) - (graphHeight - dp(8)) * (value / maxValue)
                 if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
-            canvas.drawLine(0f, graphHeight - 1, graphWidth, graphHeight - 1, gridPaint)
-            canvas.drawLine(0f, graphHeight * .5f, graphWidth, graphHeight * .5f, gridPaint)
+            for (line in 1..3) {
+                val y = graphHeight * line / 4f
+                canvas.drawLine(0f, y, graphWidth, y, gridPaint)
+            }
             if (values.isNotEmpty()) {
                 val fill = Path(path).apply {
                     lineTo(graphWidth, graphHeight)
@@ -974,17 +1288,23 @@ class MainActivity : Activity() {
         private const val REQUEST_VPN_PERMISSION = 101
         private const val STATE_TAB = "tab"
         private const val KEY_DEVICE_ID = "device_id"
-        private const val KEY_DARK_MODE = "dark_mode"
+        private const val KEY_THEME = "theme"
+        private const val KEY_NOTICE_HIDDEN = "notice_hidden"
         private const val KEY_SERVER = "selected_server"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect"
         private const val KEY_RETRIES = "retries"
-        private const val KEY_LANGUAGE = "language"
+        private const val KEY_LANGUAGE_NAME = "language_name"
         private const val KEY_DATA_LIMIT = "data_limit"
         private const val KEY_VALID_THROUGH = "valid_through"
+        private const val KEY_PEAK_SPEED_BYTES = "peak_speed_bytes"
         private const val HANDSHAKE_TIMEOUT_SECONDS = 30
+        private const val GRAPH_SAMPLES = 40
         private const val SPEED_TEST_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
         private const val SPEED_TEST_MAX_BYTES = 1_000_000L
 
+        private const val THEME_LIGHT = 0
+        private const val THEME_DARK = 1
+        private const val THEME_SYSTEM = 2
         private const val TAB_HOME = 0
         private const val TAB_USAGE = 1
         private const val TAB_LOGS = 2
@@ -1004,6 +1324,9 @@ class MainActivity : Activity() {
         private const val MUTED_DARK = 0xFF989EA8.toInt()
         private const val MUTED_LIGHT = 0xFF656B74.toInt()
         private const val RED = 0xFFE62B22.toInt()
+        private const val RED_DARK = 0xFF831811.toInt()
+        private const val RED_LIGHT = 0xFFFF5C52.toInt()
+        private const val BLUE = RED
         private const val GREEN = 0xFF31D18B.toInt()
 
         private fun pingKey(server: String): String = "ping_${server.lowercase(Locale.ROOT).replace(' ', '_')}"

@@ -46,10 +46,13 @@ class VpnController(
     private var backend: GoBackend? = null
     @Volatile private var connected = false
     @Volatile private var latestPublicIp: String? = null
+    @Volatile private var latestState: ConnectionState = ConnectionState.DISCONNECTED
+    private val refreshRequested = AtomicInteger()
 
     fun connect(config: Config, serverName: String, timeoutSeconds: Int) {
         val request = generation.incrementAndGet()
         latestPublicIp = null
+        latestState = ConnectionState.CONNECTING
         publish(ConnectionSnapshot(ConnectionState.CONNECTING, "Starting WireGuard tunnel"))
         executor.execute {
             var backendForCleanup: GoBackend? = null
@@ -81,6 +84,7 @@ class VpnController(
                     if (recentHandshake) {
                         handshakeSeen = true
                         connected = true
+                        latestState = ConnectionState.CONNECTED
                         lastPing = probeEndpoint(config)
                         pingCheckedAt = System.currentTimeMillis()
                         publishSnapshot(activeBackend, ConnectionState.CONNECTED, serverName, lastPing)
@@ -92,6 +96,7 @@ class VpnController(
                 if (generation.get() != request) {
                     activeBackend.setState(tunnel, Tunnel.State.DOWN, null)
                     connected = false
+                    latestState = ConnectionState.FAILED
                     return@execute
                 }
                 if (!handshakeSeen) {
@@ -101,9 +106,11 @@ class VpnController(
                 }
 
                 while (generation.get() == request && activeBackend.getState(tunnel) == Tunnel.State.UP) {
-                    if (System.currentTimeMillis() - pingCheckedAt >= PING_REFRESH_MS) {
+                    val refreshWasRequested = refreshRequested.getAndSet(0) > 0
+                    if (refreshWasRequested || System.currentTimeMillis() - pingCheckedAt >= PING_REFRESH_MS) {
                         lastPing = probeEndpoint(config)
                         pingCheckedAt = System.currentTimeMillis()
+                        requestPublicIp(request)
                     }
                     publishSnapshot(activeBackend, ConnectionState.CONNECTED, serverName, lastPing)
                     Thread.sleep(POLL_INTERVAL_MS)
@@ -111,6 +118,7 @@ class VpnController(
 
                 if (connected && generation.get() == request) {
                     connected = false
+                    latestState = ConnectionState.FAILED
                     publish(ConnectionSnapshot(ConnectionState.FAILED, "WireGuard tunnel disconnected"))
                 }
             } catch (exception: Exception) {
@@ -131,11 +139,18 @@ class VpnController(
                     publish(ConnectionSnapshot(ConnectionState.FAILED, message))
                 }
             }
+
         }
+    }
+
+    fun refresh() {
+        if (!connected || latestState != ConnectionState.CONNECTED) return
+        refreshRequested.incrementAndGet()
     }
 
     fun disconnect() {
         generation.incrementAndGet()
+        latestState = ConnectionState.DISCONNECTED
         executor.execute {
             try {
                 backend?.setState(tunnel, Tunnel.State.DOWN, null)
@@ -159,6 +174,7 @@ class VpnController(
         serverName: String,
         ping: Long
     ) {
+        latestState = state
         val stats = activeBackend.getStatistics(tunnel)
         publish(
             ConnectionSnapshot(
