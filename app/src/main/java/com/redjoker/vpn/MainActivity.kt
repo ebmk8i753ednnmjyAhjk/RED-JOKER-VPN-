@@ -21,6 +21,7 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -212,8 +213,11 @@ class MainActivity : Activity() {
         homeSubStatus?.text = when {
             connectionState == ConnectionState.CONNECTED -> "Connected to $activeServer"
             connectionState == ConnectionState.CONNECTING -> "Starting encrypted Xray tunnel…"
-            else -> connectionMessage
+            connectionState == ConnectionState.FAILED -> connectionMessage
+            else -> ""
         }
+        homeSubStatus?.visibility =
+            if (connectionState == ConnectionState.DISCONNECTED) View.INVISIBLE else View.VISIBLE
         powerButton?.text = when (connectionState) {
             ConnectionState.CONNECTING -> "CANCEL"
             ConnectionState.CONNECTED -> "DISCONNECT"
@@ -235,6 +239,22 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(color(BACKGROUND_DARK, BACKGROUND_LIGHT))
+            setOnApplyWindowInsetsListener { view, insets ->
+                val topInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    insets.getInsets(WindowInsets.Type.statusBars()).top
+                } else {
+                    @Suppress("DEPRECATION")
+                    insets.systemWindowInsetTop
+                }
+                val bottomInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+                } else {
+                    @Suppress("DEPRECATION")
+                    insets.systemWindowInsetBottom
+                }
+                view.setPadding(0, topInset, 0, bottomInset)
+                insets
+            }
         }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -698,7 +718,12 @@ class MainActivity : Activity() {
         sectionTitle("ABOUT")
         body.addView(groupCard().apply {
             addView(settingRow("ⓘ", "About", "RED JOKER VPN · Version 1.0", "›") {
-                alert("About", "RED JOKER VPN\nVersion 1.0")
+                android.app.AlertDialog.Builder(this@MainActivity)
+                    .setIcon(R.drawable.ic_round_logo)
+                    .setTitle("About")
+                    .setMessage("RED JOKER VPN\nVersion 1.0")
+                    .setPositiveButton("OK", null)
+                    .show()
             })
         })
     }
@@ -740,7 +765,7 @@ class MainActivity : Activity() {
         }
         row.addView(brandMark(), LinearLayout.LayoutParams(dp(36), dp(36)))
         val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        names.addView(text("RJ JOKER VPN", 20f, foreground(), true))
+        names.addView(text("RED JOKER VPN", 20f, foreground(), true))
         row.addView(names, LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(12) })
         if (showRefresh) {
             row.addView(text("⟳", 34f, foreground()).apply {
@@ -756,7 +781,8 @@ class MainActivity : Activity() {
 
     private fun brandMark(): View = ImageView(this).apply {
         setImageResource(R.drawable.ic_round_logo)
-        contentDescription = "RJ JOKER VPN logo"
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        contentDescription = "RED JOKER VPN shield logo"
     }
 
     private fun showServerPicker() {

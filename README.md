@@ -10,7 +10,7 @@ No admin server feed is configured yet, so the picker starts empty and Refresh r
 
 ## Build
 
-GitHub Actions downloads the pinned AndroidLibXrayLite v26.12.22 AAR, verifies its SHA-256 (`6dd2e2a0d7a07713790b96109020667594db920153c5a0e924a7dbfa166330e0`), and builds a debug APK on pushes and manual dispatch. Download the `RED-JOKER-VPN-APK` artifact from a completed workflow.
+GitHub Actions downloads the pinned AndroidLibXrayLite v26.12.22 AAR, verifies its SHA-256 (`6dd2e2a0d7a07713790b96109020667594db920153c5a0e924a7dbfa166330e0`), and builds debug and unsigned release APKs on pushes and manual dispatch. Download both from the `RED-JOKER-VPN-APKs` artifact.
 
 For a local build, place the verified `libv2ray.aar` from the [v26.12.22 release](https://github.com/2dust/AndroidLibXrayLite/releases/tag/v26.12.22) at `app/libs/libv2ray.aar`, then run:
 
