@@ -639,7 +639,7 @@ class MainActivity : Activity() {
             addView(divider())
             addView(settingRow("⌁", "Share VPN", "Wi-Fi Direct or phone hotspot", "›") {
                 try {
-                    startActivity(Intent(android.provider.Settings.ACTION_TETHER_SETTINGS))
+                    startActivity(Intent("android.settings.TETHER_SETTINGS"))
                 } catch (_: Exception) {
                     startActivity(Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
                 }
