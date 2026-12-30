@@ -1,18 +1,18 @@
 # RED JOKER VPN
 
-An Android client for WireGuard with Home, Usage, Logs, and Settings screens. The interface follows the supplied Hokage VPN screen layouts with RED JOKER branding and red accents.
+An Android VLESS VPN client with Home, Usage, Logs, and Settings screens. The UI follows the supplied Hokage VPN layout with RED JOKER branding and red accents.
 
-## VPN protocol and servers
+## Servers and VPN
 
-The current app uses WireGuard's Android `GoBackend`; it does not implement VLESS. Server locations are labels only and no VPN endpoints are included. Select a location and enter the authorized WireGuard server details from the server-selection flow. Register the generated client public key with that server before connecting. The app generates a WireGuard keypair on first launch and encrypts its private key with Android Keystore.
+The app runs Xray core through `AndroidLibXrayLite` and Android `VpnService`. Server links can be imported temporarily by long-pressing **Select server** on Home. Imported `vless://` links are encrypted with an Android Keystore AES-GCM key. The parser supports VLESS WebSocket links with TLS or no TLS, including WebSocket path and Host, SNI, fingerprint, and ALPN.
 
-The app only reports Connected after the WireGuard backend reports a recent peer handshake. Ping values only appear when the endpoint responds to an ICMP reachability probe. Public IP lookup and speed testing use HTTPS services and require a working tunnel. Usage history, device ID, and settings are stored locally.
+No admin server feed is configured yet, so the picker starts empty and Refresh reports that no feed is available; it does not show placeholder locations. The VPN becomes Connected only after Xray starts and a connectivity probe succeeds. Xray errors are recorded in Logs.
 
 ## Build
 
-GitHub Actions builds a debug APK on pushes and on manual dispatch. Download the `RED-JOKER-VPN-APK` artifact from the completed workflow.
+GitHub Actions downloads the pinned AndroidLibXrayLite v26.12.22 AAR, verifies its SHA-256 (`6dd2e2a0d7a07713790b96109020667594db920153c5a0e924a7dbfa166330e0`), and builds a debug APK on pushes and manual dispatch. Download the `RED-JOKER-VPN-APK` artifact from a completed workflow.
 
-For local builds, use Android SDK platform 35 and Gradle 8.7:
+For a local build, place the verified `libv2ray.aar` from the [v26.12.22 release](https://github.com/2dust/AndroidLibXrayLite/releases/tag/v26.12.22) at `app/libs/libv2ray.aar`, then run:
 
 ```sh
 gradle assembleDebug

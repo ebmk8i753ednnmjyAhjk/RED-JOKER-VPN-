@@ -1,10 +1,12 @@
 package com.redjoker.vpn
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -12,6 +14,7 @@ import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,50 +29,45 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import java.net.InetAddress
-import java.net.URL
 import java.text.DecimalFormat
 import java.util.Locale
 import java.util.UUID
-import javax.net.ssl.HttpsURLConnection
 import kotlin.math.max
 
 class MainActivity : Activity() {
     private val preferences by lazy { getSharedPreferences("app_settings", MODE_PRIVATE) }
     private lateinit var logStore: LogStore
     private lateinit var usageStore: UsageStore
-    private lateinit var configStore: ServerConfigStore
-    private lateinit var secureKeyStore: SecureKeyStore
-    private lateinit var controller: VpnController
+    private lateinit var serverStore: SecureVlessStore
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var connectionState = ConnectionState.DISCONNECTED
     private var connectionMessage = "Not connected"
     private var activeServer = ""
-    private var selectedServer = "South Africa"
+    private var selectedServerId = ""
+    private var selectedServerName = ""
     private var selectedTab = TAB_HOME
     private var usagePeriodDays: Int? = 1
     private var darkMode = true
     private var receivedBytes = 0L
     private var sentBytes = 0L
     private var pingMillis: Long? = null
-    private var publicIp: String? = null
     private var downloadSpeed = 0.0
     private var uploadSpeed = 0.0
+    private var connectedAtMillis = 0L
     private val speedHistory = java.util.ArrayDeque<Float>()
     private var previousRx = 0L
     private var previousTx = 0L
     private var previousSampleAt = 0L
     private var retryCount = 0
     private var autoReconnectInProgress = false
-    private var pendingServer = ""
 
     private var homeStatus: TextView? = null
     private var homeSubStatus: TextView? = null
     private var homePing: TextView? = null
     private var homeDownload: TextView? = null
     private var homeUpload: TextView? = null
-    private var homeIp: TextView? = null
+    private var homeTimer: TextView? = null
     private var powerButton: TextView? = null
     private var usageReceived: TextView? = null
     private var usageSent: TextView? = null
@@ -77,24 +75,62 @@ class MainActivity : Activity() {
     private var usageUploadSpeed: TextView? = null
     private var graphView: UsageGraphView? = null
 
+    private val vpnStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != XrayVpnService.ACTION_STATE) return
+            val state = runCatching {
+                ConnectionState.valueOf(intent.getStringExtra(XrayVpnService.EXTRA_STATE).orEmpty())
+            }.getOrElse { ConnectionState.DISCONNECTED }
+            val ping = intent.getLongExtra(XrayVpnService.EXTRA_PING, -1L).takeIf { it >= 0 }
+            onConnectionUpdate(
+                ConnectionSnapshot(
+                    state = state,
+                    message = intent.getStringExtra(XrayVpnService.EXTRA_MESSAGE).orEmpty(),
+                    serverName = intent.getStringExtra(XrayVpnService.EXTRA_SERVER_NAME).orEmpty(),
+                    receivedBytes = intent.getLongExtra(XrayVpnService.EXTRA_RECEIVED, 0L),
+                    sentBytes = intent.getLongExtra(XrayVpnService.EXTRA_SENT, 0L),
+                    pingMillis = ping,
+                    connectedAtMillis = intent.getLongExtra(XrayVpnService.EXTRA_CONNECTED_AT, 0L)
+                )
+            )
+        }
+    }
+    private var vpnReceiverRegistered = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         logStore = LogStore(this)
         usageStore = UsageStore(this)
-        configStore = ServerConfigStore(this)
-        secureKeyStore = SecureKeyStore(this)
-        controller = VpnController(this, ::onConnectionUpdate)
+        serverStore = SecureVlessStore(this)
         darkMode = when (preferences.getInt(KEY_THEME, THEME_DARK)) {
             THEME_LIGHT -> false
             THEME_SYSTEM -> isSystemDark()
             else -> true
         }
-        selectedServer = preferences.getString(KEY_SERVER, "") ?: ""
+        selectedServerId = preferences.getString(KEY_SERVER, "").orEmpty()
+        selectedServerName = serverStore.profile(selectedServerId)?.name.orEmpty()
+        if (selectedServerName.isBlank()) {
+            selectedServerId = ""
+            preferences.edit().remove(KEY_SERVER).apply()
+        }
         retryCount = 0
         selectedTab = savedInstanceState?.getInt(STATE_TAB) ?: TAB_HOME
         deviceId()
-        secureKeyStore.keyPair()
         render()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        registerVpnStateReceiver()
+        startService(Intent(this, XrayVpnService::class.java).setAction(XrayVpnService.ACTION_QUERY))
+    }
+
+    override fun onStop() {
+        if (vpnReceiverRegistered) {
+            unregisterReceiver(vpnStateReceiver)
+            vpnReceiverRegistered = false
+        }
+        super.onStop()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -110,31 +146,18 @@ class MainActivity : Activity() {
             failConnection("Android VPN permission was not granted")
             return
         }
-        startTunnel(pendingServer)
+        startTunnel()
     }
 
     private fun onConnectionUpdate(snapshot: ConnectionSnapshot) {
         val oldState = connectionState
-        val oldIp = publicIp
         connectionState = snapshot.state
         connectionMessage = snapshot.message
         receivedBytes = snapshot.receivedBytes
         sentBytes = snapshot.sentBytes
         pingMillis = snapshot.pingMillis
-        publicIp = snapshot.publicIp
-        activeServer = if (snapshot.state == ConnectionState.CONNECTED) {
-            snapshot.message.removePrefix("Connected to ")
-        } else {
-            ""
-        }
-        if (snapshot.state == ConnectionState.CONNECTED) {
-            val ping = snapshot.pingMillis
-            if (ping == null) {
-                preferences.edit().remove(pingKey(activeServer)).apply()
-            } else {
-                preferences.edit().putLong(pingKey(activeServer), ping).apply()
-            }
-        }
+        activeServer = snapshot.serverName
+        connectedAtMillis = snapshot.connectedAtMillis
 
         if (snapshot.state == ConnectionState.CONNECTED) {
             val now = System.currentTimeMillis()
@@ -160,16 +183,16 @@ class MainActivity : Activity() {
         if (oldState != snapshot.state) {
             logStore.add(
                 when (snapshot.state) {
-                    ConnectionState.CONNECTING -> "Starting WireGuard tunnel for $selectedServer"
-                    ConnectionState.CONNECTED -> "WireGuard handshake verified for $activeServer"
-                    ConnectionState.DISCONNECTED -> "WireGuard tunnel disconnected"
+                    ConnectionState.CONNECTING -> "Starting Xray tunnel for ${selectedServerName.ifBlank { "server" }}"
+                    ConnectionState.CONNECTED -> "Xray tunnel connected to $activeServer"
+                    ConnectionState.DISCONNECTED -> "Xray tunnel disconnected"
                     ConnectionState.FAILED -> "Connection failed: ${snapshot.message}"
                 }
             )
         }
 
         updateLiveViews()
-        if (oldState != snapshot.state || oldIp != publicIp) render()
+        if (oldState != snapshot.state) render()
 
         if (snapshot.state == ConnectionState.FAILED && preferences.getBoolean(KEY_AUTO_RECONNECT, true)) {
             scheduleReconnect()
@@ -187,9 +210,8 @@ class MainActivity : Activity() {
         }
         homeStatus?.setTextColor(if (connectionState == ConnectionState.CONNECTED) GREEN else foreground())
         homeSubStatus?.text = when {
-            connectionState == ConnectionState.CONNECTED && publicIp != null -> "Public IP  $publicIp"
             connectionState == ConnectionState.CONNECTED -> "Connected to $activeServer"
-            connectionState == ConnectionState.CONNECTING -> "Creating encrypted tunnel…"
+            connectionState == ConnectionState.CONNECTING -> "Starting encrypted Xray tunnel…"
             else -> connectionMessage
         }
         powerButton?.text = when (connectionState) {
@@ -200,7 +222,7 @@ class MainActivity : Activity() {
         homePing?.text = pingMillis?.let { "$it ms" } ?: "—"
         homeDownload?.text = formatSpeed(downloadSpeed)
         homeUpload?.text = formatSpeed(uploadSpeed)
-        homeIp?.text = publicIp ?: "Looking up address…"
+        homeTimer?.text = formatDuration(connectedAtMillis)
         usageReceived?.text = formatBytes(usageStore.totals(usagePeriodDays).received)
         usageSent?.text = formatBytes(usageStore.totals(usagePeriodDays).sent)
         usageDownloadSpeed?.text = formatSpeed(downloadSpeed)
@@ -241,7 +263,7 @@ class MainActivity : Activity() {
         homePing = null
         homeDownload = null
         homeUpload = null
-        homeIp = null
+        homeTimer = null
         powerButton = null
         usageReceived = null
         usageSent = null
@@ -331,7 +353,7 @@ class MainActivity : Activity() {
             isFocusable = true
             setOnClickListener { showServerPicker() }
             setOnLongClickListener {
-                editServerConfig(selectedServer)
+                showImportVlessSheet()
                 true
             }
         }
@@ -341,8 +363,22 @@ class MainActivity : Activity() {
         }
         serverRow.addView(serverGlobe(), LinearLayout.LayoutParams(dp(60), dp(60)))
         val serverText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        serverText.addView(text(if (selectedServer.isBlank()) "Select server" else selectedServer, 16f, foreground(), true))
-        serverText.addView(text(if (configStore.configFor(selectedServer).endpoint.isBlank()) "Tap to choose" else "Tap to change", 12f, muted()), topMargin(4))
+        serverText.addView(
+            text(
+                if (selectedServerName.isBlank()) "Select server" else selectedServerName,
+                16f,
+                foreground(),
+                true
+            )
+        )
+        serverText.addView(
+            text(
+                selectedProfile()?.let { "${it.host}:${it.port} · Tap to change" } ?: "Tap to choose",
+                12f,
+                muted()
+            ),
+            topMargin(4)
+        )
         serverRow.addView(serverText, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
             leftMargin = dp(12)
         })
@@ -380,12 +416,15 @@ class MainActivity : Activity() {
         if (connectionState == ConnectionState.CONNECTED) {
             body.addView(spacer(16))
             body.addView(card().apply {
-                addView(text("PUBLIC IP", 10f, muted(), true))
-                homeIp = text(publicIp ?: "Looking up address…", 16f, foreground(), true)
-                addView(homeIp, topMargin(7))
+                addView(text("CONNECTED FOR", 10f, muted(), true))
+                homeTimer = text(formatDuration(connectedAtMillis), 16f, foreground(), true)
+                addView(homeTimer, topMargin(7))
             })
             body.addView(spacer(12))
-            addPublicKeyCard(body)
+            body.addView(card().apply {
+                addView(text("VLESS SERVER", 10f, muted(), true))
+                addView(text(activeServer, 16f, foreground(), true), topMargin(7))
+            })
         }
     }
 
@@ -664,76 +703,13 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun editServerConfig(server: String) {
-        val current = configStore.configFor(server)
-        val fields = listOf(
-            "Endpoint" to input(current.endpoint).apply { hint = "vpn.example.com:51820" },
-            "Server public key" to input(current.serverPublicKey).apply { hint = "Base64 WireGuard public key" },
-            "Allowed IPs" to input(current.allowedIps).apply { hint = "0.0.0.0/0, ::/0" },
-            "DNS" to input(current.dns).apply { hint = "Automatic or 1.1.1.1" },
-            "Client address" to input(current.clientAddress).apply { hint = "10.66.0.2/32" }
-        )
-        val form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(4))
-            addView(text("Enter details from your authorized WireGuard server.", 12f, muted()))
-            fields.forEach { (label, field) ->
-                addView(text(label, 11f, muted(), true), topMargin(10))
-                addView(field, topMargin(3))
-            }
-        }
-        android.app.AlertDialog.Builder(this)
-            .setTitle("$server server")
-            .setView(form)
-            .setPositiveButton("Save") { _, _ ->
-                configStore.save(
-                    server,
-                    ServerConfig(
-                        endpoint = fields[0].second.text.toString(),
-                        serverPublicKey = fields[1].second.text.toString(),
-                        allowedIps = fields[2].second.text.toString(),
-                        dns = fields[3].second.text.toString(),
-                        clientAddress = fields[4].second.text.toString()
-                    )
-                )
-                logStore.add("WireGuard server details saved for $server")
-                toast("Server details saved")
-                render()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun refreshStatus(button: View) {
-        button.animate().rotationBy(360f).setDuration(550L).start()
+    private fun refreshServerList(button: View? = null) {
+        button?.animate()?.rotationBy(360f)?.setDuration(550L)?.start()
+        logStore.add("Server list refresh requested; no server feed is configured")
         if (connectionState == ConnectionState.CONNECTED) {
-            controller.refresh()
-            logStore.add("Refreshed ping, public IP and WireGuard statistics")
-        } else {
-            logStore.add("Refreshed server list and connection statistics")
-            val endpoint = configStore.configFor(selectedServer).endpoint
-            if (endpoint.isNotBlank()) {
-                Thread({
-                    val measuredPing = try {
-                        val parsed = com.wireguard.config.InetEndpoint.parse(endpoint)
-                        val resolved = parsed.resolved.orElse(null)?.host ?: parsed.host
-                        val address = InetAddress.getByName(resolved)
-                        val startedAt = System.nanoTime()
-                        if (!address.isReachable(1_500)) -1L
-                        else (System.nanoTime() - startedAt) / 1_000_000L
-                    } catch (_: Exception) {
-                        -1L
-                    }
-                    runOnUiThread {
-                        pingMillis = measuredPing.takeIf { it >= 0 }
-                        if (pingMillis == null) preferences.edit().remove(pingKey(selectedServer)).apply()
-                        else preferences.edit().putLong(pingKey(selectedServer), pingMillis!!).apply()
-                        homePing?.text = pingMillis?.let { "$it ms" } ?: "— ms"
-                    }
-                }, "red-joker-ping-refresh").start()
-            }
+            startService(Intent(this, XrayVpnService::class.java).setAction(XrayVpnService.ACTION_REFRESH))
         }
-        toast("Refreshed")
+        toast("No server feed configured yet")
     }
 
     private fun switchRow(
@@ -757,16 +733,6 @@ class MainActivity : Activity() {
         return row
     }
 
-    private fun addPublicKeyCard(body: LinearLayout) {
-        body.addView(card().apply {
-            addView(text("WIREGUARD PUBLIC KEY", 10f, muted(), true))
-            addView(text(secureKeyStore.publicKey(), 12f, foreground()), topMargin(7))
-            addView(actionButton("Copy public key", false) {
-                copyText("WireGuard public key", secureKeyStore.publicKey())
-            }, topMargin(10))
-        })
-    }
-
     private fun brandHeader(showRefresh: Boolean = false): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -779,10 +745,10 @@ class MainActivity : Activity() {
         if (showRefresh) {
             row.addView(text("⟳", 34f, foreground()).apply {
                 gravity = Gravity.CENTER
-                contentDescription = "Refresh VPN statistics"
+                contentDescription = "Refresh server list"
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { refreshStatus(this) }
+                setOnClickListener { refreshServerList(this) }
             }, LinearLayout.LayoutParams(dp(48), dp(48)))
         }
         return row
@@ -794,54 +760,244 @@ class MainActivity : Activity() {
     }
 
     private fun showServerPicker() {
-        val rows = SERVERS.map { name ->
-            val configured = configStore.configFor(name).endpoint.isNotBlank()
-            val ping = preferences.getLong(pingKey(name), -1L)
-            "$name    ${if (!configured) "Configure endpoint" else if (ping >= 0) "Ping $ping ms" else "Ping —"}"
-        }.toTypedArray()
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Select server")
-            .setItems(rows) { _, index ->
-                selectedServer = SERVERS[index]
-                preferences.edit().putString(KEY_SERVER, selectedServer).apply()
-                if (configStore.configFor(selectedServer).endpoint.isBlank()) {
-                    editServerConfig(selectedServer)
-                } else {
-                    render()
+        val dialog = android.app.Dialog(this)
+        val profiles = serverStore.profiles()
+        val content = sheetContent().apply {
+            addView(sheetTitle("Select", "server"))
+            if (profiles.isEmpty()) {
+                addView(
+                    text(
+                        "No servers yet. Tap the refresh icon to download them.",
+                        15f,
+                        SHEET_MUTED,
+                        true
+                    ).apply { setLineSpacing(dp(2).toFloat(), 1f) },
+                    LinearLayout.LayoutParams(MATCH, WRAP).apply {
+                        topMargin = dp(22)
+                        bottomMargin = dp(20)
+                    }
+                )
+            } else {
+                val list = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
                 }
+                profiles.forEach { profile ->
+                    list.addView(serverProfileRow(profile, dialog))
+                }
+                addView(list, topMargin(16))
+                addView(
+                    text("Long-press Select server on Home to add another link.", 12f, SHEET_MUTED),
+                    topMargin(12)
+                )
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+            addView(sheetButton("Refresh") { refreshServerList() })
+        }
+        showBottomSheet(dialog, content)
     }
+
+    private fun serverProfileRow(profile: VlessProfile, dialog: android.app.Dialog): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(8), dp(10))
+            background = rounded(Color.WHITE, 14f, SHEET_STROKE)
+            isClickable = true
+            isFocusable = true
+
+            val labels = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(text(profile.name, 15f, SHEET_FOREGROUND, true))
+                addView(
+                    text("${profile.host}:${profile.port} · VLESS", 12f, SHEET_MUTED),
+                    topMargin(3)
+                )
+            }
+            addView(labels, LinearLayout.LayoutParams(0, WRAP, 1f))
+            if (selectedServerId == profile.id) {
+                addView(text("✓", 20f, RED, true).apply {
+                    setPadding(dp(8), 0, dp(8), 0)
+                })
+            }
+            addView(text("×", 22f, SHEET_MUTED, true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(8), 0, dp(8), 0)
+                contentDescription = "Remove ${profile.name}"
+                setOnClickListener {
+                    serverStore.remove(profile.id)
+                    if (selectedServerId == profile.id) {
+                        selectedServerId = ""
+                        selectedServerName = ""
+                        preferences.edit().remove(KEY_SERVER).apply()
+                    }
+                    logStore.add("Removed VLESS server ${profile.name}")
+                    dialog.dismiss()
+                    render()
+                    showServerPicker()
+                }
+            })
+            setOnClickListener {
+                selectedServerId = profile.id
+                selectedServerName = profile.name
+                preferences.edit().putString(KEY_SERVER, selectedServerId).apply()
+                logStore.add("Selected VLESS server ${profile.name}")
+                dialog.dismiss()
+                render()
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply {
+                bottomMargin = dp(9)
+            }
+        }
+
+    private fun showImportVlessSheet() {
+        val dialog = android.app.Dialog(this)
+        val linkInput = EditText(this).apply {
+            hint = "vless://UUID@host:443?type=ws&security=tls..."
+            setTextColor(SHEET_FOREGROUND)
+            setHintTextColor(SHEET_MUTED)
+            textSize = 13f
+            minLines = 3
+            maxLines = 5
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_VARIATION_URI
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rounded(Color.WHITE, 12f, SHEET_STROKE)
+            setHorizontallyScrolling(false)
+        }
+        val error = text("", 12f, RED, true)
+        val content = sheetContent().apply {
+            addView(sheetTitle("Add", "server"))
+            addView(text("Paste a VLESS WebSocket link. It will be encrypted on this device.", 13f, SHEET_MUTED), topMargin(14))
+            addView(linkInput, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(16) })
+            addView(error, topMargin(8))
+            addView(sheetButton("Save server") {
+                try {
+                    val profile = serverStore.save(linkInput.text.toString())
+                    logStore.add("Saved VLESS server ${profile.name} securely on this device")
+                    dialog.dismiss()
+                    render()
+                    showServerPicker()
+                } catch (exception: Exception) {
+                    val detail = exception.message?.takeIf(String::isNotBlank) ?: "Could not save this link"
+                    error.text = detail
+                    logStore.add("VLESS server import failed: $detail")
+                }
+            }, LinearLayout.LayoutParams(MATCH, dp(58)).apply { topMargin = dp(18) })
+        }
+        showBottomSheet(dialog, content)
+        dialog.window?.setSoftInputMode(
+            android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        )
+        linkInput.post {
+            linkInput.requestFocus()
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .showSoftInput(linkInput, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun sheetContent(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(22), dp(20), dp(24))
+        background = GradientDrawable().apply {
+            setColor(SHEET_BACKGROUND)
+            setCornerRadii(floatArrayOf(
+                dp(28).toFloat(), dp(28).toFloat(),
+                dp(28).toFloat(), dp(28).toFloat(),
+                0f, 0f, 0f, 0f
+            ))
+        }
+    }
+
+    private fun sheetTitle(first: String, highlighted: String): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(text("$first ", 21f, SHEET_FOREGROUND, true))
+            addView(text(highlighted, 21f, RED, true))
+        }
+
+    private fun sheetButton(label: String, action: () -> Unit): TextView =
+        text(label, 16f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(RED_LIGHT, RED, RED_DARK)
+            ).apply { cornerRadius = dp(18).toFloat() }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { action() }
+            layoutParams = LinearLayout.LayoutParams(MATCH, dp(58))
+        }
+
+    private fun showBottomSheet(dialog: android.app.Dialog, content: View) {
+        dialog.setContentView(content)
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setLayout(MATCH, WRAP)
+            setGravity(Gravity.BOTTOM)
+            addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            attributes = attributes.apply { dimAmount = 0.60f }
+            navigationBarColor = SHEET_BACKGROUND
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                isNavigationBarContrastEnforced = false
+            }
+        }
+    }
+
+    @Suppress("UnspecifiedRegisterReceiverFlag")
+    private fun registerVpnStateReceiver() {
+        if (vpnReceiverRegistered) return
+        val filter = IntentFilter(XrayVpnService.ACTION_STATE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(vpnStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(vpnStateReceiver, filter)
+        }
+        vpnReceiverRegistered = true
+    }
+
+    private fun selectedProfile(): VlessProfile? =
+        selectedServerId.takeIf(String::isNotBlank)?.let(serverStore::profile)
 
     private fun onPowerPressed() {
         when (connectionState) {
             ConnectionState.CONNECTED, ConnectionState.CONNECTING -> {
                 retryCount = 0
-                controller.disconnect()
+                autoReconnectInProgress = false
+                startService(Intent(this, XrayVpnService::class.java).setAction(XrayVpnService.ACTION_STOP))
             }
             else -> {
-                try {
-                    configStore.buildWireGuardConfig(selectedServer, secureKeyStore.keyPair())
-                    pendingServer = selectedServer
-                    retryCount = 0
-                    val permission = VpnService.prepare(this)
-                    if (permission == null) startTunnel(pendingServer)
-                    else startActivityForResult(permission, REQUEST_VPN_PERMISSION)
-                } catch (exception: Exception) {
-                    failConnection(exception.message ?: "Invalid server configuration")
+                if (selectedProfile() == null) {
+                    selectedServerId = ""
+                    selectedServerName = ""
+                    showServerPicker()
+                    return
                 }
+                retryCount = 0
+                val permission = VpnService.prepare(this)
+                if (permission == null) startTunnel()
+                else startActivityForResult(permission, REQUEST_VPN_PERMISSION)
             }
         }
     }
 
-    private fun startTunnel(server: String) {
-        try {
-            val config = configStore.buildWireGuardConfig(server, secureKeyStore.keyPair())
-            controller.connect(config, server, HANDSHAKE_TIMEOUT_SECONDS)
-        } catch (exception: Exception) {
-            failConnection(exception.message ?: "Invalid server configuration")
+    private fun startTunnel() {
+        val profile = selectedProfile()
+        if (profile == null) {
+            selectedServerId = ""
+            selectedServerName = ""
+            showServerPicker()
+            return
         }
+        selectedServerName = profile.name
+        startForegroundService(
+            Intent(this, XrayVpnService::class.java)
+                .setAction(XrayVpnService.ACTION_START)
+                .putExtra(XrayVpnService.EXTRA_LINK, profile.link)
+                .putExtra(XrayVpnService.EXTRA_SERVER_NAME, profile.name)
+        )
     }
 
     private fun scheduleReconnect() {
@@ -855,7 +1011,7 @@ class MainActivity : Activity() {
             if (preferences.getBoolean(KEY_AUTO_RECONNECT, true) &&
                 connectionState == ConnectionState.FAILED
             ) {
-                startTunnel(selectedServer)
+                startTunnel()
             }
         }, 3_000L)
     }
@@ -876,42 +1032,11 @@ class MainActivity : Activity() {
 
     private fun runSpeedTest() {
         if (connectionState != ConnectionState.CONNECTED) {
-            toast("Connect to a WireGuard server before testing speed")
+            toast("Connect to a VLESS server before testing speed")
             return
         }
-        toast("Testing download speed through the VPN…")
-        Thread({
-            var connection: HttpsURLConnection? = null
-            try {
-                connection = URL(SPEED_TEST_URL).openConnection() as HttpsURLConnection
-                connection.connectTimeout = 5_000
-                connection.readTimeout = 10_000
-                connection.setRequestProperty("Range", "bytes=0-999999")
-                val start = System.nanoTime()
-                val bytes = connection.inputStream.use { input ->
-                    val buffer = ByteArray(16 * 1024)
-                    var total = 0L
-                    var count: Int
-                    while (input.read(buffer).also { count = it } >= 0 && total < SPEED_TEST_MAX_BYTES) {
-                        total += count
-                    }
-                    total
-                }
-                val seconds = ((System.nanoTime() - start).coerceAtLeast(1)) / 1_000_000_000.0
-                val mbps = bytes * 8 / seconds / 1_000_000.0
-                runOnUiThread {
-                    logStore.add("VPN speed test completed: ${DecimalFormat("#0.00").format(mbps)} Mbps download")
-                    alert("Speed test", "Measured download: ${DecimalFormat("#0.00").format(mbps)} Mbps\nData transferred: ${formatBytes(bytes)}")
-                }
-            } catch (exception: Exception) {
-                runOnUiThread {
-                    logStore.add("Speed test failed: ${exception.message ?: "network error"}")
-                    alert("Speed test failed", exception.message ?: "Could not complete the download test.")
-                }
-            } finally {
-                connection?.disconnect()
-            }
-        }, "red-joker-speed-test").start()
+        toast("Checking latency through Xray…")
+        startService(Intent(this, XrayVpnService::class.java).setAction(XrayVpnService.ACTION_TEST))
     }
 
     private fun pageHeader(title: String, subtitle: String): View {
@@ -1060,8 +1185,12 @@ class MainActivity : Activity() {
             android.content.res.Configuration.UI_MODE_NIGHT_YES
 
     private fun dnsLabel(): String {
-        val dns = configStore.configFor(selectedServer).dns
-        return if (dns.isBlank()) "Automatic" else dns
+        val dns = preferences.getString(KEY_DNS_SERVER, "").orEmpty()
+        return when (dns) {
+            "1.1.1.1" -> "Cloudflare · 1.1.1.1"
+            "8.8.8.8" -> "Google · 8.8.8.8"
+            else -> "Automatic"
+        }
     }
 
     private fun showDnsPicker() {
@@ -1069,11 +1198,9 @@ class MainActivity : Activity() {
         android.app.AlertDialog.Builder(this)
             .setTitle("DNS")
             .setItems(options) { _, index ->
-                val config = configStore.configFor(selectedServer)
-                configStore.save(
-                    selectedServer,
-                    config.copy(dns = listOf("", "1.1.1.1", "8.8.8.8")[index])
-                )
+                preferences.edit()
+                    .putString(KEY_DNS_SERVER, listOf("", "1.1.1.1", "8.8.8.8")[index])
+                    .apply()
                 logStore.add("DNS changed to ${options[index]}")
                 render()
             }
@@ -1226,6 +1353,19 @@ class MainActivity : Activity() {
     private fun formatSpeed(bytesPerSecond: Double): String =
         "${formatBytes(bytesPerSecond.toLong())}/s"
 
+    private fun formatDuration(startedAtMillis: Long): String {
+        if (startedAtMillis <= 0L) return "00:00"
+        val elapsedSeconds = ((System.currentTimeMillis() - startedAtMillis).coerceAtLeast(0L)) / 1_000L
+        val hours = elapsedSeconds / 3_600L
+        val minutes = (elapsedSeconds % 3_600L) / 60L
+        val seconds = elapsedSeconds % 60L
+        return if (hours > 0) {
+            String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        }
+    }
+
     private fun color(dark: Int, light: Int): Int = if (darkMode) dark else light
     private fun foreground(): Int = color(FOREGROUND_DARK, FOREGROUND_LIGHT)
     private fun muted(): Int = color(MUTED_DARK, MUTED_LIGHT)
@@ -1291,16 +1431,14 @@ class MainActivity : Activity() {
         private const val KEY_THEME = "theme"
         private const val KEY_NOTICE_HIDDEN = "notice_hidden"
         private const val KEY_SERVER = "selected_server"
+        private const val KEY_DNS_SERVER = "dns_server"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect"
         private const val KEY_RETRIES = "retries"
         private const val KEY_LANGUAGE_NAME = "language_name"
         private const val KEY_DATA_LIMIT = "data_limit"
         private const val KEY_VALID_THROUGH = "valid_through"
         private const val KEY_PEAK_SPEED_BYTES = "peak_speed_bytes"
-        private const val HANDSHAKE_TIMEOUT_SECONDS = 30
         private const val GRAPH_SAMPLES = 40
-        private const val SPEED_TEST_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
-        private const val SPEED_TEST_MAX_BYTES = 1_000_000L
 
         private const val THEME_LIGHT = 0
         private const val THEME_DARK = 1
@@ -1312,7 +1450,6 @@ class MainActivity : Activity() {
         private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
-        private val SERVERS = listOf("South Africa", "Germany", "Netherlands", "USA", "UK")
         private const val BACKGROUND_DARK = 0xFF090A0C.toInt()
         private const val BACKGROUND_LIGHT = 0xFFF4F4F4.toInt()
         private const val PANEL_DARK = 0xFF151619.toInt()
@@ -1328,7 +1465,9 @@ class MainActivity : Activity() {
         private const val RED_LIGHT = 0xFFFF5C52.toInt()
         private const val BLUE = RED
         private const val GREEN = 0xFF31D18B.toInt()
-
-        private fun pingKey(server: String): String = "ping_${server.lowercase(Locale.ROOT).replace(' ', '_')}"
+        private const val SHEET_BACKGROUND = 0xFFEAF7FA.toInt()
+        private const val SHEET_FOREGROUND = 0xFF17191C.toInt()
+        private const val SHEET_MUTED = 0xFF61717C.toInt()
+        private const val SHEET_STROKE = 0xFFD7E8EC.toInt()
     }
 }

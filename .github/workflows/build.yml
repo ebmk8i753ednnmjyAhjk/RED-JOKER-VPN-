@@ -25,8 +25,17 @@ jobs:
         with:
           gradle-version: "8.7"
 
+      - name: Download pinned AndroidLibXrayLite runtime
+        run: |
+          mkdir -p app/libs
+          curl --fail --location --retry 3 \
+            https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.12.22/libv2ray.aar \
+            --output app/libs/libv2ray.aar
+          echo "6dd2e2a0d7a07713790b96109020667594db920153c5a0e924a7dbfa166330e0  app/libs/libv2ray.aar" \
+            | sha256sum --check --status
+
       - name: Build debug APK
-        run: gradle assembleDebug --stacktrace
+        run: gradle testDebugUnitTest assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
